@@ -100,6 +100,13 @@
               </svg>
               <span class="sr-only">Copy app link</span>
             </button>
+            <button class="btn ghost board-action-btn" id="btnSearch" type="button" aria-label="Search boards and nodes" title="Search">
+              <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14Zm0 2a5 5 0 1 1 0 10 5 5 0 0 1 0-10Z" fill="none"></path>
+                <path d="M16.5 16.5 20 20" fill="none"></path>
+              </svg>
+              <span class="sr-only">Search</span>
+            </button>
             <button class="btn ghost board-action-btn board-action-btn--danger" id="btnDeleteBoard" type="button" aria-label="Delete active board" title="Delete active board">
               <svg class="btn-icon btn-icon-delete" viewBox="0 0 24 24" aria-hidden="true">
                 <path d="M7 4a2 2 0 0 1 2-2h6a2 2 0 0 1 2 2v2h4a1 1 0 1 1 0 2h-1.069l-.867 12.142A2 2 0 0 1 17.069 22H6.93a2 2 0 0 1-1.995-1.858L4.07 8H3a1 1 0 0 1 0-2h4zm2 2h6V4H9zM6.074 8l.857 12H17.07l.857-12zM10 10a1 1 0 0 1 1 1v6a1 1 0 1 1-2 0v-6a1 1 0 0 1 1-1m4 0a1 1 0 0 1 1 1v6a1 1 0 1 1-2 0v-6a1 1 0 0 1 1-1" fill="currentColor"/>
@@ -238,6 +245,24 @@
                 <input id="downloadSearch" type="search" placeholder="Search projects" autocomplete="off" />
               </div>
               <div class="download-grid" id="downloadGrid" aria-live="polite"></div>
+            </div>
+          </div>
+
+          <div class="search-overlay" id="searchOverlay" hidden>
+            <div class="search-backdrop" data-search-close="true"></div>
+            <div class="search-modal" role="dialog" aria-modal="true" aria-label="Search boards and nodes">
+              <div class="search-header">
+                <div>
+                  <div class="search-title">Search</div>
+                  <div class="search-sub">Find boards and nodes across projects.</div>
+                </div>
+                <button class="btn ghost search-close" id="searchClose" type="button" aria-label="Close search panel">Close</button>
+              </div>
+              <div class="search-input">
+                <label class="sr-only" for="searchInput">Search</label>
+                <input id="searchInput" type="search" placeholder="Search boards and nodes" autocomplete="off" />
+              </div>
+              <div class="search-results" id="searchResults" aria-live="polite"></div>
             </div>
           </div>
 

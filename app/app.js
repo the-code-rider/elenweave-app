@@ -59,11 +59,16 @@ const els = {
   downloadClose: document.getElementById('downloadClose'),
   downloadSearch: document.getElementById('downloadSearch'),
   downloadGrid: document.getElementById('downloadGrid'),
+  searchOverlay: document.getElementById('searchOverlay'),
+  searchClose: document.getElementById('searchClose'),
+  searchInput: document.getElementById('searchInput'),
+  searchResults: document.getElementById('searchResults'),
   importFile: document.getElementById('importFile'),
   btnNew: document.getElementById('btnNew'),
   btnSortBoards: document.getElementById('btnSortBoards'),
   btnShareBoard: document.getElementById('btnShareBoard'),
   btnShareLink: document.getElementById('btnShareLink'),
+  btnSearch: document.getElementById('btnSearch'),
   btnDeleteBoard: document.getElementById('btnDeleteBoard'),
   componentPicker: document.getElementById('componentPicker'),
   inputBar: document.getElementById('inputBar'),
@@ -465,6 +470,8 @@ let lastSelectedNodeEl = null;
 let desktopRuntimeInfo = null;
 let desktopSettingsBusy = false;
 let pendingDeleteBoard = null;
+let searchTimer = null;
+let searchQuery = '';
 let nodeContextMenu = {
   el: null,
   nodeId: null,
@@ -917,6 +924,7 @@ els.btnShareBoard?.addEventListener('click', () => setEmbedModalOpen(true));
 els.btnShareLink?.addEventListener('click', () => {
   void copyAppLink();
 });
+els.btnSearch?.addEventListener('click', () => setSearchPanelOpen(true));
 els.deleteBoardClose?.addEventListener('click', () => setDeleteBoardModalOpen(false));
 els.deleteBoardCancel?.addEventListener('click', () => setDeleteBoardModalOpen(false));
 els.deleteBoardConfirm?.addEventListener('click', () => {
@@ -935,6 +943,7 @@ els.embedModal?.addEventListener('click', (event) => {
 });
 els.embedThemeSelect?.addEventListener('change', () => updateEmbedPanel());
 els.embedCopyBtn?.addEventListener('click', () => copyEmbedLink());
+els.searchClose?.addEventListener('click', () => setSearchPanelOpen(false));
 els.downloadClose?.addEventListener('click', () => setDownloadPanelOpen(false));
 els.downloadOverlay?.addEventListener('click', (event) => {
   if (!event.target || !(event.target instanceof HTMLElement)) return;
@@ -942,10 +951,30 @@ els.downloadOverlay?.addEventListener('click', (event) => {
     setDownloadPanelOpen(false);
   }
 });
+els.searchOverlay?.addEventListener('click', (event) => {
+  if (!event.target || !(event.target instanceof HTMLElement)) return;
+  if (event.target.dataset.searchClose === 'true') {
+    setSearchPanelOpen(false);
+  }
+});
 els.downloadSearch?.addEventListener('input', (event) => {
   const target = event.target;
   if (!(target instanceof HTMLInputElement)) return;
   renderDownloadPanel(target.value);
+});
+els.searchInput?.addEventListener('input', (event) => {
+  const target = event.target;
+  if (!(target instanceof HTMLInputElement)) return;
+  scheduleSearch(target.value);
+});
+els.searchResults?.addEventListener('click', (event) => {
+  const target = event.target instanceof Element ? event.target.closest('.search-result') : null;
+  if (!(target instanceof HTMLElement)) return;
+  const projectId = String(target.dataset.projectId || '').trim();
+  const boardId = String(target.dataset.boardId || '').trim();
+  const nodeId = String(target.dataset.nodeId || '').trim();
+  if (!projectId || !boardId) return;
+  openSearchResult({ projectId, boardId, nodeId: nodeId || null });
 });
 
 els.componentPicker.addEventListener('change', (e) => {
@@ -1041,6 +1070,10 @@ window.addEventListener('keydown', (event) => {
 window.addEventListener('keydown', (event) => {
   if (event.key !== 'Escape') return;
   setSettingsPanelOpen(false);
+});
+window.addEventListener('keydown', (event) => {
+  if (event.key !== 'Escape') return;
+  setSearchPanelOpen(false);
 });
 window.addEventListener('keydown', (event) => {
   if (event.key !== 'Escape') return;
@@ -1205,7 +1238,9 @@ if (canvasShell) {
   };
   const shouldIgnoreWheel = (target) => {
     if (!(target instanceof HTMLElement)) return false;
-    return Boolean(target.closest('.input-bar, .hint-center, .status, .panel-expand, .modal, .app-panel'));
+    return Boolean(target.closest(
+      '.input-bar, .hint-center, .status, .panel-expand, .modal, .app-panel, .download-modal, .download-overlay, .search-modal, .search-overlay'
+    ));
   };
   canvasShell.addEventListener('wheel', (event) => {
     if (!view?.canvas) return;
@@ -3886,6 +3921,7 @@ function clearBoardViewForEmptyProject() {
   collapseNotificationPanel();
   syncAppUrl();
   updateShareLinkButton();
+  updateSearchButton();
 }
 
 function setDeleteBoardModalOpen(open) {
@@ -5162,6 +5198,66 @@ function focusOnAiResult(targetId, outcome) {
   if (!node || !view.canvas || !view.camera) return;
   view.camera.x = -(node.x + node.w / 2) * view.camera.s + view.canvas.clientWidth / 2;
   view.camera.y = -(node.y + node.h / 2) * view.camera.s + view.canvas.clientHeight / 2;
+}
+
+function focusNodeById(nodeId) {
+  if (!nodeId || !view?.graph) return;
+  const node = view.graph.getNode(nodeId);
+  if (!node) return;
+  if (typeof view.selectNode === 'function') {
+    view.selectNode(nodeId);
+  }
+  if (typeof view.moveTo === 'function') {
+    view.moveTo(nodeId);
+    return;
+  }
+  if (typeof view.focusNode === 'function') {
+    view.focusNode(nodeId);
+    return;
+  }
+  if (!view.canvas || !view.camera) return;
+  view.camera.x = -(node.x + node.w / 2) * view.camera.s + view.canvas.clientWidth / 2;
+  view.camera.y = -(node.y + node.h / 2) * view.camera.s + view.canvas.clientHeight / 2;
+  if (typeof view._invalidate === 'function') view._invalidate();
+}
+
+async function openSearchResult({ projectId, boardId, nodeId }) {
+  setSearchPanelOpen(false);
+  try {
+    if (projectId !== activeProjectId) {
+      await activateProject(projectId, { skipSave: true, force: true, createBoardIfEmpty: false });
+    }
+    await activateBoard(boardId, { skipSave: true, projectId });
+    const ready = await waitForActiveBoard(boardId, 2200);
+    if (nodeId && ready) {
+      window.requestAnimationFrame(() => {
+        window.requestAnimationFrame(() => focusNodeById(nodeId));
+      });
+    }
+  } catch (err) {
+    console.warn('Search navigation failed', err);
+    setStatus('Unable to open search result.', 1800);
+  }
+}
+
+function waitForActiveBoard(boardId, timeoutMs = 1800) {
+  const targetId = String(boardId || '').trim();
+  if (!targetId) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const start = performance.now();
+    const tick = () => {
+      if (activeBoardId === targetId && view?.graph?.id === targetId) {
+        resolve(true);
+        return;
+      }
+      if (performance.now() - start > timeoutMs) {
+        resolve(false);
+        return;
+      }
+      window.requestAnimationFrame(tick);
+    };
+    tick();
+  });
 }
 
 function readFileAsDataUrl(file) {
@@ -6589,6 +6685,7 @@ function updateDeleteBoardButton() {
   els.btnDeleteBoard.setAttribute('title', title);
   els.btnDeleteBoard.setAttribute('aria-label', title);
   updateShareLinkButton();
+  updateSearchButton();
 }
 
 function updateShareLinkButton() {
@@ -6598,6 +6695,15 @@ function updateShareLinkButton() {
   const title = hasActiveBoard ? 'Copy app link' : 'Select a board to copy a link';
   els.btnShareLink.setAttribute('title', title);
   els.btnShareLink.setAttribute('aria-label', title);
+}
+
+function updateSearchButton() {
+  if (!els.btnSearch) return;
+  const enabled = IS_SERVER_MODE && !forceClientMode;
+  const title = enabled ? 'Search boards and nodes' : 'Search requires server mode';
+  els.btnSearch.disabled = !enabled;
+  els.btnSearch.setAttribute('title', title);
+  els.btnSearch.setAttribute('aria-label', title);
 }
 
 function formatShortDate(value) {
@@ -6968,6 +7074,123 @@ function setDownloadPanelOpen(open) {
     }
     void loadPublicCatalog(true);
     renderDownloadPanel('');
+  }
+}
+
+function setSearchPanelOpen(open) {
+  if (!els.searchOverlay) return;
+  const isOpen = Boolean(open);
+  els.searchOverlay.hidden = !isOpen;
+  if (isOpen) {
+    updateSearchButton();
+    if (els.searchInput) {
+      els.searchInput.value = searchQuery;
+      els.searchInput.focus();
+    }
+    if (searchQuery) {
+      void runSearch(searchQuery);
+    } else {
+      renderSearchStatus('Type to search.');
+    }
+  }
+}
+
+function resolveProjectName(projectId) {
+  if (!projectId) return '';
+  const entry = projectIndex.find((project) => project.id === projectId);
+  return entry?.name || projectId;
+}
+
+function renderSearchStatus(text) {
+  if (!els.searchResults) return;
+  els.searchResults.innerHTML = '';
+  const empty = document.createElement('div');
+  empty.className = 'search-empty';
+  empty.textContent = text || 'No results.';
+  els.searchResults.appendChild(empty);
+}
+
+function renderSearchResults(results) {
+  if (!els.searchResults) return;
+  els.searchResults.innerHTML = '';
+  if (!results || !results.length) {
+    renderSearchStatus('No matches found.');
+    return;
+  }
+  const frag = document.createDocumentFragment();
+  results.forEach((result) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'search-result';
+    button.dataset.type = result.type || '';
+    button.dataset.projectId = result.projectId || '';
+    button.dataset.boardId = result.boardId || '';
+    if (result.type === 'node') {
+      button.dataset.nodeId = result.nodeId || '';
+    }
+
+    const title = document.createElement('div');
+    title.className = 'search-result-title';
+    if (result.type === 'node') {
+      title.textContent = result.nodeTitle || 'Node match';
+    } else {
+      title.textContent = result.name || 'Untitled board';
+    }
+
+    const meta = document.createElement('div');
+    meta.className = 'search-result-meta';
+    const metaParts = [];
+    const projectLabel = resolveProjectName(result.projectId);
+    if (projectLabel) metaParts.push(projectLabel);
+    if (result.type === 'node') {
+      if (result.boardName) {
+        metaParts.push(result.boardName);
+      } else if (result.boardId) {
+        metaParts.push(`Board ${result.boardId}`);
+      }
+    } else if (result.boardId) {
+      metaParts.push(`Board ${result.boardId}`);
+    }
+    meta.textContent = metaParts.join(' • ');
+
+    button.append(title, meta);
+    frag.appendChild(button);
+  });
+  els.searchResults.appendChild(frag);
+}
+
+function scheduleSearch(value) {
+  const nextQuery = String(value || '').trim();
+  searchQuery = nextQuery;
+  if (searchTimer) {
+    window.clearTimeout(searchTimer);
+  }
+  searchTimer = window.setTimeout(() => {
+    searchTimer = null;
+    void runSearch(nextQuery);
+  }, 280);
+}
+
+async function runSearch(query) {
+  const trimmed = String(query || '').trim();
+  searchQuery = trimmed;
+  if (!trimmed) {
+    renderSearchStatus('Type to search.');
+    return;
+  }
+  if (!IS_SERVER_MODE || forceClientMode) {
+    renderSearchStatus('Search requires server mode.');
+    return;
+  }
+  renderSearchStatus('Searching...');
+  try {
+    const params = new URLSearchParams({ q: trimmed, limit: '50' });
+    const payload = await apiFetch(`/api/search?${params.toString()}`);
+    const results = Array.isArray(payload?.results) ? payload.results : [];
+    renderSearchResults(results);
+  } catch (err) {
+    console.warn('Search failed', err);
+    renderSearchStatus('Search failed.');
   }
 }
 
@@ -7404,6 +7627,7 @@ async function initApp() {
   renderForm(COMPONENT_CONFIG[0], null);
   updateSendButton();
   updateRecordButton();
+  updateSearchButton();
   if (els.providerSelect) {
     els.providerSelect.value = loadProvider();
   }

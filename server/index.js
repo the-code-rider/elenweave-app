@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { randomBytes, createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import fs from 'node:fs/promises';
+import Database from 'better-sqlite3';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_DIR = path.resolve(__dirname, '..');
@@ -13,6 +14,7 @@ const DATA_ROOT = resolveDataRoot();
 const PROJECTS_DIR = path.join(DATA_ROOT, 'projects');
 const LOCKS_DIR = path.join(DATA_ROOT, 'locks');
 const INDEX_FILE = path.join(DATA_ROOT, 'index.json');
+const SEARCH_DB_PATH = path.join(DATA_ROOT, 'search.db');
 const SEED_STATE_FILE = path.join(DATA_ROOT, '.seed-state.json');
 const HOST = process.env.HOST || '127.0.0.1';
 const PORT = Number.parseInt(process.env.PORT || '8787', 10);
@@ -102,6 +104,14 @@ const READ_ONLY_CONFIG = {
 const MAX_PUBLIC_MANIFEST_BYTES = 2 * 1024 * 1024;
 const MAX_PUBLIC_BOARD_BYTES = 8 * 1024 * 1024;
 const MAX_PUBLIC_ASSET_BYTES = 50 * 1024 * 1024;
+const SEARCH_QUEUE_DELAY_MS = 300;
+const SEARCH_RETRY_DELAY_MS = 5000;
+const SEARCH_MAX_LIMIT = 100;
+
+let searchDb = null;
+let searchQueue = new Map();
+let searchWorkerTimer = null;
+let searchWorkerActive = false;
 
 function resolveDataRoot() {
   const fromEnv = String(process.env.ELENWEAVE_DATA_DIR || '').trim();
@@ -238,6 +248,292 @@ function firstNonEmptyString(...values) {
     if (text) return text;
   }
   return '';
+}
+
+function initSearchDb() {
+  if (!IS_SERVER_RUNTIME) return null;
+  if (searchDb) return searchDb;
+  try {
+    const db = new Database(SEARCH_DB_PATH);
+    db.pragma('journal_mode = WAL');
+    db.pragma('synchronous = NORMAL');
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS board_meta (
+        project_id TEXT NOT NULL,
+        board_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (project_id, board_id)
+      );
+      CREATE VIRTUAL TABLE IF NOT EXISTS board_fts USING fts5(
+        project_id,
+        board_id,
+        content,
+        tokenize = 'unicode61'
+      );
+      CREATE TABLE IF NOT EXISTS node_meta (
+        project_id TEXT NOT NULL,
+        board_id TEXT NOT NULL,
+        node_id TEXT NOT NULL,
+        title TEXT,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (project_id, board_id, node_id)
+      );
+      CREATE VIRTUAL TABLE IF NOT EXISTS node_fts USING fts5(
+        project_id,
+        board_id,
+        node_id,
+        content,
+        tokenize = 'unicode61'
+      );
+    `);
+    searchDb = db;
+    return db;
+  } catch (err) {
+    console.warn('Search DB init failed', err);
+    return null;
+  }
+}
+
+function normalizeNodeText(value) {
+  if (value === null || value === undefined) return '';
+  if (typeof value !== 'string') return '';
+  return value.trim();
+}
+
+function extractNodeText(node) {
+  if (!node || typeof node !== 'object') return '';
+  const parts = [];
+  const push = (value) => {
+    const text = normalizeNodeText(value);
+    if (text) parts.push(text);
+  };
+  push(node.text);
+  const data = node.data && typeof node.data === 'object' ? node.data : null;
+  if (data) {
+    push(data.text);
+    push(data.markdown);
+    push(data.value);
+    push(data.title);
+  }
+  const props = node.props && typeof node.props === 'object' ? node.props : null;
+  if (props) {
+    push(props.title);
+    push(props.label);
+  }
+  return parts.join(' ');
+}
+
+function resolveNodeTitle(node) {
+  return firstNonEmptyString(
+    node?.props?.title,
+    node?.data?.title,
+    node?.props?.label,
+    node?.text
+  );
+}
+
+function extractBoardText(payload) {
+  if (!payload || !Array.isArray(payload.nodes)) return '';
+  const parts = [];
+  payload.nodes.forEach((node) => {
+    const text = extractNodeText(node);
+    if (text) parts.push(text);
+  });
+  return parts.join(' ');
+}
+
+function indexBoardPayload(projectId, boardId, payload) {
+  const db = initSearchDb();
+  if (!db) return;
+  const safeProjectId = String(projectId || '').trim();
+  const safeBoardId = String(boardId || '').trim();
+  if (!safeProjectId || !safeBoardId || !payload) return;
+  const name = String(payload.name || 'Untitled');
+  const updatedAt = Number(payload.updatedAt || nowTs());
+  const boardContent = extractBoardText(payload);
+  const nodes = Array.isArray(payload.nodes) ? payload.nodes : [];
+
+  const tx = db.transaction(() => {
+    db.prepare(`
+      INSERT INTO board_meta (project_id, board_id, name, updated_at)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(project_id, board_id)
+      DO UPDATE SET name = excluded.name, updated_at = excluded.updated_at
+    `).run(safeProjectId, safeBoardId, name, updatedAt);
+
+    db.prepare('DELETE FROM board_fts WHERE project_id = ? AND board_id = ?')
+      .run(safeProjectId, safeBoardId);
+    db.prepare('INSERT INTO board_fts (project_id, board_id, content) VALUES (?, ?, ?)')
+      .run(safeProjectId, safeBoardId, boardContent);
+
+    db.prepare('DELETE FROM node_meta WHERE project_id = ? AND board_id = ?')
+      .run(safeProjectId, safeBoardId);
+    db.prepare('DELETE FROM node_fts WHERE project_id = ? AND board_id = ?')
+      .run(safeProjectId, safeBoardId);
+
+    const nodeMetaStmt = db.prepare(`
+      INSERT INTO node_meta (project_id, board_id, node_id, title, updated_at)
+      VALUES (?, ?, ?, ?, ?)
+    `);
+    const nodeFtsStmt = db.prepare(`
+      INSERT INTO node_fts (project_id, board_id, node_id, content)
+      VALUES (?, ?, ?, ?)
+    `);
+    nodes.forEach((node) => {
+      const nodeId = String(node?.id || '').trim();
+      if (!nodeId) return;
+      const content = extractNodeText(node);
+      if (!content) return;
+      const titleRaw = resolveNodeTitle(node);
+      const title = titleRaw ? String(titleRaw).trim().slice(0, 160) : '';
+      nodeMetaStmt.run(safeProjectId, safeBoardId, nodeId, title, updatedAt);
+      nodeFtsStmt.run(safeProjectId, safeBoardId, nodeId, content);
+    });
+  });
+
+  tx();
+}
+
+function removeBoardIndex(projectId, boardId) {
+  const db = initSearchDb();
+  if (!db) return;
+  const safeProjectId = String(projectId || '').trim();
+  const safeBoardId = String(boardId || '').trim();
+  if (!safeProjectId || !safeBoardId) return;
+  const tx = db.transaction(() => {
+    db.prepare('DELETE FROM board_meta WHERE project_id = ? AND board_id = ?')
+      .run(safeProjectId, safeBoardId);
+    db.prepare('DELETE FROM board_fts WHERE project_id = ? AND board_id = ?')
+      .run(safeProjectId, safeBoardId);
+    db.prepare('DELETE FROM node_meta WHERE project_id = ? AND board_id = ?')
+      .run(safeProjectId, safeBoardId);
+    db.prepare('DELETE FROM node_fts WHERE project_id = ? AND board_id = ?')
+      .run(safeProjectId, safeBoardId);
+  });
+  tx();
+}
+
+async function indexBoardById(projectId, boardId) {
+  const payload = await loadBoard(projectId, boardId);
+  if (!payload) {
+    removeBoardIndex(projectId, boardId);
+    return;
+  }
+  indexBoardPayload(projectId, boardId, payload);
+}
+
+async function rebuildSearchIndex() {
+  const db = initSearchDb();
+  if (!db) return;
+  db.exec('DELETE FROM board_meta; DELETE FROM board_fts; DELETE FROM node_meta; DELETE FROM node_fts;');
+  const index = await readIndex();
+  const projects = Array.isArray(index?.projects) ? index.projects : [];
+  for (const project of projects) {
+    const projectId = project?.id;
+    if (!projectId) continue;
+    const meta = await loadProjectMeta(projectId);
+    if (!meta) continue;
+    const boards = Array.isArray(meta.boards) ? meta.boards : [];
+    for (const board of boards) {
+      const boardId = board?.id;
+      if (!boardId) continue;
+      const payload = await loadBoard(projectId, boardId);
+      if (!payload) continue;
+      indexBoardPayload(projectId, boardId, payload);
+    }
+  }
+}
+
+function scheduleSearchWorker(delay = SEARCH_QUEUE_DELAY_MS) {
+  if (searchWorkerTimer || searchWorkerActive) return;
+  searchWorkerTimer = setTimeout(() => {
+    searchWorkerTimer = null;
+    void runSearchWorker();
+  }, delay);
+}
+
+function enqueueIndexJob(job) {
+  if (!IS_SERVER_RUNTIME) return;
+  const db = initSearchDb();
+  if (!db) return;
+  const projectId = String(job?.projectId || '').trim();
+  const boardId = String(job?.boardId || '').trim();
+  if (!projectId || !boardId) return;
+  const key = `${projectId}::${boardId}`;
+  if (job?.type === 'remove') {
+    searchQueue.set(key, { type: 'remove', projectId, boardId });
+  } else {
+    const existing = searchQueue.get(key);
+    if (existing?.type === 'remove') return;
+    searchQueue.set(key, { type: 'upsert', projectId, boardId });
+  }
+  scheduleSearchWorker(SEARCH_QUEUE_DELAY_MS);
+}
+
+function enqueueRebuildJob() {
+  if (!IS_SERVER_RUNTIME) return;
+  const db = initSearchDb();
+  if (!db) return;
+  searchQueue.set('__rebuild__', { type: 'rebuild' });
+  scheduleSearchWorker(SEARCH_QUEUE_DELAY_MS);
+}
+
+async function runSearchWorker() {
+  if (searchWorkerActive) return;
+  searchWorkerActive = true;
+  let job = null;
+  try {
+    const db = initSearchDb();
+    if (!db) return;
+    const next = searchQueue.entries().next();
+    if (next.done) return;
+    const [key, entry] = next.value;
+    searchQueue.delete(key);
+    job = entry;
+    if (job.type === 'rebuild') {
+      await rebuildSearchIndex();
+    } else if (job.type === 'remove') {
+      removeBoardIndex(job.projectId, job.boardId);
+    } else {
+      await indexBoardById(job.projectId, job.boardId);
+    }
+  } catch (err) {
+    console.warn('Search index job failed', err);
+    if (job) {
+      if (job.type === 'rebuild') {
+        searchQueue.set('__rebuild__', job);
+      } else {
+        const key = `${job.projectId}::${job.boardId}`;
+        searchQueue.set(key, job);
+      }
+      scheduleSearchWorker(SEARCH_RETRY_DELAY_MS);
+      return;
+    }
+  } finally {
+    searchWorkerActive = false;
+    if (searchQueue.size) scheduleSearchWorker(SEARCH_QUEUE_DELAY_MS);
+  }
+}
+
+function buildSearchQuery(raw) {
+  const tokens = String(raw || '')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/g)
+    .filter(Boolean);
+  if (!tokens.length) return '';
+  return tokens.map((token) => `${token}*`).join(' ');
+}
+
+function isSearchIndexEmpty() {
+  const db = initSearchDb();
+  if (!db) return true;
+  try {
+    const row = db.prepare('SELECT COUNT(1) AS count FROM board_meta').get();
+    return !row || !row.count;
+  } catch {
+    return true;
+  }
 }
 
 async function loadAiConfig() {
@@ -623,6 +919,7 @@ async function loadBoard(projectId, boardId) {
 async function saveBoardPayload(projectId, boardId, payload) {
   const next = normalizeBoardPayload(boardId, payload);
   await writeJsonAtomic(boardPath(projectId, boardId), next);
+  enqueueIndexJob({ type: 'upsert', projectId, boardId });
   return next;
 }
 
@@ -708,6 +1005,7 @@ async function clearDataStore() {
   await fs.rm(PROJECTS_DIR, { recursive: true, force: true });
   await fs.mkdir(PROJECTS_DIR, { recursive: true });
   await writeIndex({ projects: [] });
+  await fs.rm(SEARCH_DB_PATH, { force: true }).catch(() => {});
 }
 
 async function copyNativeSeed(seedDir) {
@@ -1066,6 +1364,12 @@ async function deleteProject(projectId) {
     await writeIndex(index);
 
     await fs.rm(projectDir(projectId), { recursive: true, force: true });
+    if (Array.isArray(meta.boards)) {
+      meta.boards.forEach((board) => {
+        if (!board?.id) return;
+        enqueueIndexJob({ type: 'remove', projectId, boardId: board.id });
+      });
+    }
     return true;
   });
 }
@@ -1412,6 +1716,8 @@ async function deleteBoard(projectId, boardId) {
       updatedAt: meta.updatedAt
     });
 
+    enqueueIndexJob({ type: 'remove', projectId, boardId });
+
     return true;
   });
 }
@@ -1655,6 +1961,107 @@ async function handleApi(req, res, url) {
       'Access-Control-Allow-Headers': 'Content-Type'
     });
     res.end();
+    return;
+  }
+
+  if (req.method === 'GET' && url.pathname === '/api/search') {
+    const rawQuery = String(url.searchParams.get('q') || '').trim();
+    if (!rawQuery) {
+      sendJson(res, 400, { error: 'InvalidRequest', message: 'Missing search query.' });
+      return;
+    }
+    const limitRaw = Number.parseInt(String(url.searchParams.get('limit') || '25'), 10);
+    const limit = Number.isFinite(limitRaw)
+      ? Math.max(1, Math.min(SEARCH_MAX_LIMIT, limitRaw))
+      : 25;
+    const ftsQuery = buildSearchQuery(rawQuery);
+    if (!ftsQuery) {
+      sendJson(res, 400, { error: 'InvalidRequest', message: 'Search query is empty.' });
+      return;
+    }
+    const db = initSearchDb();
+    if (!db) {
+      sendJson(res, 503, { error: 'SearchUnavailable', message: 'Search index unavailable.' });
+      return;
+    }
+    if (isSearchIndexEmpty()) {
+      enqueueRebuildJob();
+    }
+    try {
+      const perTypeLimit = Math.min(limit, SEARCH_MAX_LIMIT);
+      const boardRows = db.prepare(`
+        SELECT
+          board_fts.project_id AS projectId,
+          board_fts.board_id AS boardId,
+          board_meta.name AS name,
+          board_meta.updated_at AS updatedAt,
+          bm25(board_fts) AS score
+        FROM board_fts
+        JOIN board_meta
+          ON board_meta.project_id = board_fts.project_id
+          AND board_meta.board_id = board_fts.board_id
+        WHERE board_fts MATCH ?
+        ORDER BY score
+        LIMIT ?
+      `).all(ftsQuery, perTypeLimit);
+
+      const nodeRows = db.prepare(`
+        SELECT
+          node_fts.project_id AS projectId,
+          node_fts.board_id AS boardId,
+          node_fts.node_id AS nodeId,
+          node_meta.title AS nodeTitle,
+          board_meta.name AS boardName,
+          board_meta.updated_at AS updatedAt,
+          bm25(node_fts) AS score
+        FROM node_fts
+        JOIN node_meta
+          ON node_meta.project_id = node_fts.project_id
+          AND node_meta.board_id = node_fts.board_id
+          AND node_meta.node_id = node_fts.node_id
+        LEFT JOIN board_meta
+          ON board_meta.project_id = node_fts.project_id
+          AND board_meta.board_id = node_fts.board_id
+        WHERE node_fts MATCH ?
+        ORDER BY score
+        LIMIT ?
+      `).all(ftsQuery, perTypeLimit);
+
+      const boardResults = boardRows.map((row) => ({
+        type: 'board',
+        projectId: row.projectId,
+        boardId: row.boardId,
+        name: row.name || 'Untitled',
+        updatedAt: row.updatedAt || null,
+        score: row.score !== null && row.score !== undefined ? -row.score : 0
+      }));
+
+      const nodeResults = nodeRows.map((row) => ({
+        type: 'node',
+        projectId: row.projectId,
+        boardId: row.boardId,
+        nodeId: row.nodeId,
+        boardName: row.boardName || '',
+        nodeTitle: row.nodeTitle || '',
+        updatedAt: row.updatedAt || null,
+        score: row.score !== null && row.score !== undefined ? -row.score : 0
+      }));
+
+      const results = [...boardResults, ...nodeResults]
+        .sort((a, b) => {
+          if (b.score !== a.score) return b.score - a.score;
+          return (b.updatedAt || 0) - (a.updatedAt || 0);
+        })
+        .slice(0, limit);
+
+      sendJson(res, 200, {
+        query: rawQuery,
+        count: results.length,
+        results
+      });
+    } catch (err) {
+      sendJson(res, 400, { error: 'InvalidRequest', message: err.message });
+    }
     return;
   }
 
@@ -2279,6 +2686,10 @@ async function start() {
   if (IS_SERVER_RUNTIME) {
     await ensureStore();
     seedResult = await applySeedBootstrap();
+    initSearchDb();
+    if (isSearchIndexEmpty()) {
+      enqueueRebuildJob();
+    }
   } else {
     applyReadOnlyConfig({}, []);
   }

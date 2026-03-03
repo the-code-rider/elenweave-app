@@ -1218,7 +1218,8 @@ html[data-theme="light"] .delete-modal .delete-confirm {
     color: #5a3b12;
 }
 
-.download-overlay {
+.download-overlay,
+.search-overlay {
     position: absolute;
     inset: 0;
     z-index: 12;
@@ -1227,22 +1228,26 @@ html[data-theme="light"] .delete-modal .delete-confirm {
     padding: 22px;
 }
 
-.download-overlay[hidden] {
+.download-overlay[hidden],
+.search-overlay[hidden] {
     display: none;
 }
 
-.download-backdrop {
+.download-backdrop,
+.search-backdrop {
     position: absolute;
     inset: 0;
     background: rgba(2, 8, 16, 0.68);
     backdrop-filter: blur(2px);
 }
 
-html[data-theme="light"] .download-backdrop {
+html[data-theme="light"] .download-backdrop,
+html[data-theme="light"] .search-backdrop {
     background: rgba(8, 16, 26, 0.35);
 }
 
-.download-modal {
+.download-modal,
+.search-modal {
     position: relative;
     width: min(980px, 100%);
     max-height: min(640px, 88%);
@@ -1258,7 +1263,8 @@ html[data-theme="light"] .download-backdrop {
     overflow: hidden;
 }
 
-.download-modal .btn {
+.download-modal .btn,
+.search-modal .btn {
     padding: 6px 10px;
     font-size: 0.72rem;
     letter-spacing: 0.08em;
@@ -1270,7 +1276,8 @@ html[data-theme="light"] .download-backdrop {
         inset 0 -2px 4px rgba(0, 0, 0, 0.35);
 }
 
-.download-modal .btn:hover {
+.download-modal .btn:hover,
+.search-modal .btn:hover {
     border-color: color-mix(in oklab, var(--app-accent) 60%, var(--app-border));
     background: linear-gradient(
         180deg,
@@ -1286,7 +1293,21 @@ html[data-theme="light"] .download-backdrop {
     gap: 12px;
 }
 
+.search-header {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+}
+
 .download-title {
+    font-size: 1rem;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--app-accent);
+}
+
+.search-title {
     font-size: 1rem;
     letter-spacing: 0.08em;
     text-transform: uppercase;
@@ -1299,7 +1320,18 @@ html[data-theme="light"] .download-backdrop {
     color: var(--app-muted);
 }
 
+.search-sub {
+    margin-top: 6px;
+    font-size: 0.75rem;
+    color: var(--app-muted);
+}
+
 .download-search {
+    display: flex;
+    justify-content: center;
+}
+
+.search-input {
     display: flex;
     justify-content: center;
 }
@@ -1316,7 +1348,24 @@ html[data-theme="light"] .download-backdrop {
     font-size: 0.8rem;
 }
 
+.search-input input {
+    width: 100%;
+    max-width: 640px;
+    min-height: 42px;
+    border-radius: 12px;
+    border: 1px solid color-mix(in oklab, var(--app-border) 70%, rgba(255, 255, 255, 0.12));
+    background: color-mix(in oklab, var(--app-panel) 86%, transparent);
+    color: var(--app-text);
+    padding: 8px 12px;
+    font-size: 0.8rem;
+}
+
 .download-search input:focus {
+    outline: 2px solid color-mix(in oklab, var(--app-accent) 60%, transparent);
+    outline-offset: 1px;
+}
+
+.search-input input:focus {
     outline: 2px solid color-mix(in oklab, var(--app-accent) 60%, transparent);
     outline-offset: 1px;
 }
@@ -1337,6 +1386,73 @@ html[data-theme="light"] .download-backdrop {
 .download-grid::-webkit-scrollbar {
     width: 0;
     height: 0;
+}
+
+.search-results {
+    display: grid;
+    gap: 12px;
+    overflow-y: auto;
+    overflow-x: hidden;
+    padding-right: 4px;
+    scrollbar-width: thin;
+    scrollbar-color: color-mix(in oklab, var(--app-border) 60%, transparent) transparent;
+}
+
+.search-results::-webkit-scrollbar {
+    width: 6px;
+}
+
+.search-results::-webkit-scrollbar-track {
+    background: transparent;
+}
+
+.search-results::-webkit-scrollbar-thumb {
+    background: color-mix(in oklab, var(--app-border) 60%, transparent);
+    border-radius: 999px;
+}
+
+.search-result {
+    border-radius: 14px;
+    border: 1px solid color-mix(in oklab, var(--app-border) 70%, rgba(255, 255, 255, 0.12));
+    background: color-mix(in oklab, var(--app-panel) 86%, transparent);
+    padding: 14px;
+    display: grid;
+    gap: 6px;
+    text-align: left;
+    cursor: pointer;
+    box-shadow:
+        inset 0 1px 0 rgba(255, 255, 255, 0.12),
+        inset 0 -2px 4px rgba(0, 0, 0, 0.35);
+    transition: border-color 140ms ease, transform 140ms ease;
+}
+
+.search-result:hover {
+    border-color: color-mix(in oklab, var(--app-accent) 60%, var(--app-border));
+    transform: translateY(-1px);
+}
+
+.search-result-title {
+    font-size: 0.8rem;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--app-text);
+    font-weight: 600;
+}
+
+.search-result-meta {
+    font-size: 0.66rem;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--app-muted);
+}
+
+.search-empty {
+    border-radius: 14px;
+    border: 1px dashed color-mix(in oklab, var(--app-border) 55%, transparent);
+    padding: 18px;
+    text-align: center;
+    color: var(--app-muted);
+    font-size: 0.75rem;
 }
 
 .download-card {
@@ -1453,19 +1569,34 @@ html[data-theme="light"] .download-modal {
     border-color: color-mix(in oklab, var(--app-border) 70%, rgba(255, 255, 255, 0.85));
 }
 
-html[data-theme="light"] .download-modal .btn {
+html[data-theme="light"] .download-modal .btn,
+html[data-theme="light"] .search-modal .btn {
     border-color: color-mix(in oklab, var(--app-border) 60%, rgba(255, 255, 255, 0.75));
     box-shadow:
         inset 0 1px 0 rgba(255, 255, 255, 0.9),
         inset 0 -1px 0 rgba(18, 24, 38, 0.12);
 }
 
-html[data-theme="light"] .download-search input {
+html[data-theme="light"] .download-search input,
+html[data-theme="light"] .search-input input {
     background: rgba(255, 255, 255, 0.9);
     border-color: color-mix(in oklab, var(--app-border) 60%, rgba(255, 255, 255, 0.8));
 }
 
 html[data-theme="light"] .download-card {
+    background: rgba(255, 255, 255, 0.92);
+    border-color: color-mix(in oklab, var(--app-border) 60%, rgba(255, 255, 255, 0.8));
+    box-shadow:
+        inset 0 1px 0 rgba(255, 255, 255, 0.9),
+        inset 0 -1px 0 rgba(18, 24, 38, 0.12);
+}
+
+html[data-theme="light"] .search-modal {
+    background: color-mix(in oklab, #ffffff 92%, rgba(255, 255, 255, 0.6));
+    border-color: color-mix(in oklab, var(--app-border) 70%, rgba(255, 255, 255, 0.85));
+}
+
+html[data-theme="light"] .search-result {
     background: rgba(255, 255, 255, 0.92);
     border-color: color-mix(in oklab, var(--app-border) 60%, rgba(255, 255, 255, 0.8));
     box-shadow:

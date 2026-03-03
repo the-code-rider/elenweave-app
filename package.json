@@ -37,6 +37,7 @@
     "node": ">=20"
   },
   "dependencies": {
+    "better-sqlite3": "^11.6.0",
     "electron": "^40.4.1"
   }
 }
