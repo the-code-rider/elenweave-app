@@ -168,6 +168,12 @@ Native seed folders may include optional `seed.config.json` with read-only defau
 - `GET /api/projects/:projectId/assets/:assetId`
 - `DELETE /api/projects/:projectId/assets/:assetId`
 
+### Search
+
+- `GET /api/search?q=<query>&limit=<n>`
+
+Detailed indexing and payload contract: `docs/SEARCH.md`
+
 ### Public projects (download/import)
 
 - `POST /api/public-projects/import` (server mode only)
