@@ -266,29 +266,76 @@
             </div>
           </div>
 
-          <div class="input-bar" id="inputBar">
-            <div class="input-group input-group--component">
-              <div class="input-select">
-                <select id="componentPicker" aria-label="Component"></select>
+          <button
+            class="btn ghost component-panel-toggle"
+            id="componentPanelToggle"
+            type="button"
+            aria-expanded="false"
+            aria-controls="componentPanel"
+            aria-label="Toggle component panel"
+            title="Components"
+          >
+            <span class="component-panel-toggle__icon" aria-hidden="true">...</span>
+            <span class="sr-only">Toggle component panel</span>
+          </button>
+
+          <aside class="component-panel" id="componentPanel" aria-label="Component panel" hidden>
+            <div class="component-panel__header">
+              <button class="btn ghost component-panel__back" id="componentPanelBack" type="button" aria-label="Back to component list" hidden>Back</button>
+              <div class="component-panel__title-wrap">
+                <div class="component-panel__title">Components</div>
+                <div class="component-panel__sub" id="componentPanelSubtitle">Select a component to add.</div>
               </div>
+              <button class="btn ghost component-panel__close" id="componentPanelClose" type="button" aria-label="Close component panel">Close</button>
             </div>
-            <div class="input-group input-group--meta" id="metaGroup">
-              <div class="input-fields" id="inputFields">
-                <div class="node-fields" id="nodeFields"></div>
-                <div class="edge-fields" id="edgeFields" aria-hidden="true">
-                  <label for="edgeLabelInput">Edge label</label>
-                  <div class="edge-row">
-                    <input id="edgeLabelInput" type="text" placeholder="Edge label" />
-                    <button class="input-btn" id="edgeLabelBtn" type="button">Set</button>
+            <div class="component-panel__body">
+              <section class="component-panel__catalog" aria-label="Component catalog">
+                <div class="component-catalog" id="componentCatalog"></div>
+              </section>
+              <section class="component-panel__editor" id="componentEditor" hidden>
+                <div class="input-group input-group--meta" id="metaGroup">
+                  <div class="input-fields" id="inputFields">
+                    <div class="edge-fields" id="edgeFields" aria-hidden="true">
+                      <label for="edgeLabelInput">Edge label</label>
+                      <div class="edge-row">
+                        <input id="edgeLabelInput" type="text" placeholder="Edge label" />
+                        <button class="input-btn" id="edgeLabelBtn" type="button">Set</button>
+                      </div>
+                    </div>
+                    <div class="node-fields" id="nodeFields"></div>
                   </div>
                 </div>
-              </div>
+                <div class="input-group input-group--asset" id="assetGroup">
+                  <div class="asset-fields" id="assetFields"></div>
+                  <div class="asset-actions">
+                    <button class="input-btn secondary" id="recordBtn" type="button" title="Record audio">● Record</button>
+                    <button class="input-btn primary" id="componentSendBtn" type="button">Add</button>
+                  </div>
+                </div>
+              </section>
             </div>
-            <div class="input-group input-group--asset" id="assetGroup">
-              <div class="asset-fields" id="assetFields"></div>
-              <div class="asset-actions">
-                <button class="input-btn secondary" id="recordBtn" type="button" title="Record audio">● Record</button>
-                <button class="input-btn primary" id="sendBtn" type="button">Add</button>
+          </aside>
+
+          <div class="input-bar input-bar--ai" id="inputBar">
+            <div class="ai-composer">
+              <label class="sr-only" for="aiPromptInput">AI message</label>
+              <textarea id="aiPromptInput" placeholder="Cast your spell....."></textarea>
+              <div class="ai-composer-actions">
+                <input
+                  type="file"
+                  id="aiMediaInput"
+                  accept="image/*,audio/*,.png,.jpg,.jpeg,.webp,.gif,.mp3,.wav,.m4a,.webm,.md,.markdown,.txt,.csv,.js,.ts,.json,.html,.css,.py,.java,.rb,.go,.rs,.c,.cpp,.sh"
+                  hidden
+                />
+                <button class="input-btn secondary icon-only" id="aiUploadBtn" type="button" aria-label="Upload file" title="Upload file">
+                  <svg viewBox="0 0 24 24" aria-hidden="true">
+                    <path d="M12 16V6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"></path>
+                    <path d="M8.5 9.5L12 6l3.5 3.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"></path>
+                    <path d="M5 18h14" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"></path>
+                  </svg>
+                </button>
+                <span class="file-chip file-chip--ai is-empty" id="aiUploadChip"></span>
+                <button class="input-btn primary" id="sendBtn" type="button">Send</button>
               </div>
             </div>
           </div>

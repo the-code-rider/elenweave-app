@@ -70,8 +70,18 @@ const els = {
   btnShareLink: document.getElementById('btnShareLink'),
   btnSearch: document.getElementById('btnSearch'),
   btnDeleteBoard: document.getElementById('btnDeleteBoard'),
-  componentPicker: document.getElementById('componentPicker'),
+  componentPanelToggle: document.getElementById('componentPanelToggle'),
+  componentPanel: document.getElementById('componentPanel'),
+  componentPanelClose: document.getElementById('componentPanelClose'),
+  componentPanelBack: document.getElementById('componentPanelBack'),
+  componentPanelSubtitle: document.getElementById('componentPanelSubtitle'),
+  componentCatalog: document.getElementById('componentCatalog'),
+  componentEditor: document.getElementById('componentEditor'),
   inputBar: document.getElementById('inputBar'),
+  aiPromptInput: document.getElementById('aiPromptInput'),
+  aiMediaInput: document.getElementById('aiMediaInput'),
+  aiUploadBtn: document.getElementById('aiUploadBtn'),
+  aiUploadChip: document.getElementById('aiUploadChip'),
   inputFields: document.getElementById('inputFields'),
   nodeFields: document.getElementById('nodeFields'),
   metaGroup: document.getElementById('metaGroup'),
@@ -82,6 +92,7 @@ const els = {
   edgeLabelInput: document.getElementById('edgeLabelInput'),
   edgeLabelBtn: document.getElementById('edgeLabelBtn'),
   recordBtn: document.getElementById('recordBtn'),
+  componentSendBtn: document.getElementById('componentSendBtn'),
   sendBtn: document.getElementById('sendBtn'),
   status: document.getElementById('status'),
   themeToggle: document.getElementById('themeToggle'),
@@ -133,6 +144,7 @@ const THEME_ORDER = ['light', 'dark', 'blueprint'];
 const EDGE_STYLE_ORDER = ['straight', 'curved'];
 const BOARD_SORT_ORDER = ['desc', 'asc'];
 const PANEL_STATE_KEY = 'elenweave_app_panel_collapsed';
+const COMPONENT_PANEL_STATE_KEY = 'elenweave_component_panel_open';
 const HINT_STATE_KEY = 'elenweave_app_hint_collapsed';
 const EDGE_STYLE_KEY = 'elenweave_app_edge_style';
 const BOARD_SORT_KEY = 'elenweave_board_sort_order';
@@ -450,6 +462,14 @@ let aiContextNodeIds = new Set();
 let statusTimer = null;
 let currentForm = null;
 let currentComponentKey = null;
+let aiComposerMediaFile = null;
+let componentPanelState = {
+  isOpen: false,
+  mode: 'add',
+  editingNodeId: null,
+  view: 'catalog'
+};
+let componentPanelToggleRaf = 0;
 let activeBoardEdit = null;
 let activeProjectEdit = null;
 let resizeSnapshot = null;
@@ -636,7 +656,85 @@ COMPONENT_CONFIG.sort((a, b) => {
   return aLabel.localeCompare(bLabel);
 });
 
-const COMPONENT_LOOKUP = new Map(COMPONENT_CONFIG.map((entry) => [entry.key, entry]));
+const COMPONENT_REGISTRY = new Map();
+
+function resolveDefaultComponentCategory(entry) {
+  const key = String(entry?.key || '').trim();
+  if (!key) return 'Other';
+  if (key === 'AI' || key === 'HtmlText' || key === 'HtmlPreview') return 'Core';
+  if (key === 'ImageViewer' || key === 'VideoPlayer' || key === 'AudioPlayer') return 'Media';
+  if (key === 'CodeSnippet' || key === 'SvgBlock' || key === 'MermaidBlock') return 'Docs & Code';
+  return 'Inputs';
+}
+
+function registerComponentType(entry) {
+  if (!entry || !entry.key) return null;
+  const normalized = {
+    ...entry,
+    category: String(entry.category || resolveDefaultComponentCategory(entry)),
+    order: Number.isFinite(entry.order) ? entry.order : 100
+  };
+  COMPONENT_REGISTRY.set(normalized.key, normalized);
+  return normalized;
+}
+
+function getRegisteredComponents(options = {}) {
+  const includeUiOnly = options.includeUiOnly === true;
+  const rows = Array.from(COMPONENT_REGISTRY.values()).filter((entry) => {
+    if (includeUiOnly) return true;
+    return !entry.uiOnly;
+  });
+  rows.sort((a, b) => {
+    const categoryCmp = String(a.category || '').localeCompare(String(b.category || ''));
+    if (categoryCmp !== 0) return categoryCmp;
+    const orderCmp = (Number(a.order) || 0) - (Number(b.order) || 0);
+    if (orderCmp !== 0) return orderCmp;
+    return String(a.label || a.key || '').localeCompare(String(b.label || b.key || ''));
+  });
+  return rows;
+}
+
+function getGroupedComponents(options = {}) {
+  const grouped = new Map();
+  getRegisteredComponents(options).forEach((entry) => {
+    const category = String(entry.category || 'Other');
+    if (!grouped.has(category)) grouped.set(category, []);
+    grouped.get(category).push(entry);
+  });
+  return grouped;
+}
+
+function getDefaultComponentConfig() {
+  const rows = getRegisteredComponents({ includeUiOnly: false });
+  return rows[0] || null;
+}
+
+const COMPONENT_ICON_SVGS = {
+  HtmlText: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 7h14M5 12h10M5 17h12"/></svg>',
+  HtmlPreview: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="5" width="17" height="14" rx="2"/><path d="M3.5 9h17"/><circle cx="6.5" cy="7" r=".6" fill="currentColor"/><circle cx="8.8" cy="7" r=".6" fill="currentColor"/></svg>',
+  OptionPicker: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="7" cy="8" r="2.2"/><path d="M11 8h7M11 16h7"/><circle cx="7" cy="16" r="2.2"/></svg>',
+  TextInput: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="6" width="16" height="12" rx="2"/><path d="M9 10v4M11 10h-2M11 14h-2"/></svg>',
+  DateTimeInput: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="5" width="16" height="14" rx="2"/><path d="M8 3.5v3M16 3.5v3M4 9h16M12 12v3M12 12h2"/></svg>',
+  SliderInput: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 8h14M5 16h14"/><circle cx="9" cy="8" r="2"/><circle cx="15" cy="16" r="2"/></svg>',
+  MultiChoice: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="6.5" width="3.2" height="3.2" rx=".6"/><rect x="5" y="14.3" width="3.2" height="3.2" rx=".6"/><path d="M10.5 8h8M10.5 16h8"/></svg>',
+  CodeSnippet: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9.5 7 5.5 12l4 5M14.5 7l4 5-4 5M13 6l-2 12"/></svg>',
+  SvgBlock: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 17 12 5l6 12z"/><circle cx="12" cy="10" r="1.2" fill="currentColor"/></svg>',
+  MermaidBlock: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="4.5" width="6" height="4.5" rx="1"/><rect x="14.5" y="4.5" width="6" height="4.5" rx="1"/><rect x="9.2" y="15" width="6" height="4.5" rx="1"/><path d="M9.5 6.8h5M12 9.2v4.6"/></svg>',
+  ImageViewer: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="5" width="17" height="14" rx="2"/><circle cx="8.5" cy="9" r="1.4"/><path d="m6 17 4.2-4 2.8 2.5 2.4-2 2.6 3.5"/></svg>',
+  VideoPlayer: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="6" width="12.5" height="12" rx="2"/><path d="m10 10 4 2-4 2z" fill="currentColor" stroke="none"/><path d="M16 10.2 20.2 8v8L16 13.8"/></svg>',
+  AudioPlayer: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 13h2l2-4 2 8 2-10 2 6h4"/></svg>'
+};
+
+const COMPONENT_ICON_FALLBACK_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="3"/><path d="M9 12h6M12 9v6"/></svg>';
+
+function getComponentIconSvg(key) {
+  return COMPONENT_ICON_SVGS[key] || COMPONENT_ICON_FALLBACK_SVG;
+}
+
+const COMPONENT_LOOKUP = COMPONENT_REGISTRY;
+COMPONENT_CONFIG.forEach((entry) => {
+  registerComponentType(entry);
+});
 const CHART_COMPONENT_SPECS = [
   {
     key: 'LineChart',
@@ -844,7 +942,7 @@ view.registerComponent('SvgBlock', { render: SvgBlock });
 view.registerComponent('MermaidBlock', { render: MermaidBlock });
 view.registerComponent('HtmlPreview', { render: HtmlPreview });
 
-initComponentSelect();
+initComponentPanelCatalog();
 applyContextMenuConfig();
 initApp();
 
@@ -977,21 +1075,49 @@ els.searchResults?.addEventListener('click', (event) => {
   openSearchResult({ projectId, boardId, nodeId: nodeId || null });
 });
 
-els.componentPicker.addEventListener('change', (e) => {
-  const key = e.target.value;
-  const prevKey = currentComponentKey;
-  const config = COMPONENT_LOOKUP.get(key);
-  currentComponentKey = key;
-  if (prevKey === 'AI' || key === 'AI') {
-    resetAiContext();
+els.componentPanelToggle?.addEventListener('click', () => {
+  if (componentPanelState.isOpen) {
+    setComponentPanelOpen(false);
+    return;
   }
-  renderForm(config, null);
-  updateSendButton();
-  updateRecordButton();
+  componentPanelState.mode = 'add';
+  componentPanelState.editingNodeId = null;
+  setComponentPanelOpen(true, { view: 'catalog' });
 });
-
-els.sendBtn.addEventListener('click', () => handleSend());
-els.recordBtn.addEventListener('click', () => toggleRecording());
+els.componentPanelClose?.addEventListener('click', () => {
+  setComponentPanelOpen(false);
+});
+els.componentPanelBack?.addEventListener('click', () => {
+  componentPanelState.mode = 'add';
+  componentPanelState.editingNodeId = null;
+  setComponentPanelView('catalog');
+  updateComponentPanelSubtitle();
+  updateSendButton();
+});
+els.componentSendBtn?.addEventListener('click', () => {
+  void handleSend();
+});
+els.sendBtn?.addEventListener('click', () => {
+  void handleAiSendFromComposer();
+});
+els.recordBtn?.addEventListener('click', () => toggleRecording());
+els.aiUploadBtn?.addEventListener('click', () => {
+  els.aiMediaInput?.click();
+});
+els.aiMediaInput?.addEventListener('change', () => {
+  const file = els.aiMediaInput?.files?.[0] || null;
+  setAiComposerMediaFile(file);
+});
+els.aiPromptInput?.addEventListener('input', () => {
+  updateSendButton();
+});
+els.aiPromptInput?.addEventListener('keydown', (event) => {
+  if (event.key !== 'Enter') return;
+  if (!event.metaKey && !event.ctrlKey) return;
+  event.preventDefault();
+  if (!hasAiInput()) return;
+  void handleAiSendFromComposer();
+});
 if (els.edgeLabelBtn) {
   els.edgeLabelBtn.addEventListener('click', () => applyEdgeLabel());
 }
@@ -1051,6 +1177,7 @@ els.hintToggle?.addEventListener('click', () => {
   if (!els.hintCenter) return;
   const collapsed = els.hintCenter.classList.toggle('is-collapsed');
   saveCollapseState(HINT_STATE_KEY, collapsed);
+  scheduleComponentPanelTogglePosition();
 });
 
 els.btnModelMatrix?.addEventListener('click', () => openModelMatrix());
@@ -1092,10 +1219,17 @@ window.addEventListener('keydown', (event) => {
   closeNodeContextMenu();
 });
 window.addEventListener('keydown', (event) => {
+  if (event.key !== 'Escape') return;
+  setComponentPanelOpen(false);
+});
+window.addEventListener('keydown', (event) => {
   if (isEditableElement(event.target)) return;
   if (!NAV_KEYS.has(event.key)) return;
   armNavFocus();
 }, true);
+window.addEventListener('resize', () => {
+  scheduleComponentPanelTogglePosition();
+});
 document.addEventListener('pointerdown', (event) => {
   const target = event.target instanceof Element ? event.target : null;
   if (!isNodeContextMenuTarget(target)) {
@@ -1109,11 +1243,21 @@ workspace.on('graph:active', (graph) => {
   closeNodeContextMenu();
   selectedNodeId = null;
   selectedEdgeId = null;
+  componentPanelState.mode = 'add';
+  componentPanelState.editingNodeId = null;
+  setComponentPanelView('catalog');
   clearSelectedNodeClass();
   realtimeTurnNodes = new Map();
   resetAiContext();
   view.selectNode(null);
   updateEdgeFields(null);
+  const config = currentComponentKey ? COMPONENT_LOOKUP.get(currentComponentKey) : getDefaultComponentConfig();
+  if (config && !config.uiOnly) {
+    renderForm(config, null);
+    updateComponentPanelSubtitle();
+    updateSendButton();
+    updateRecordButton();
+  }
   if (graph?.id) {
     activeBoardId = graph.id;
     const beforeCount = boardIndex.length;
@@ -1142,13 +1286,15 @@ view.on('selection', (node) => {
   updateEdgeFields(null);
   if (node) {
     focusSelectionIfNavigating(node);
-    if (currentComponentKey === 'AI') {
-      toggleAiContextNode(node);
-    } else {
-      syncFormToNode(node);
-      setStatus(`Selected ${node.id}`, 1200);
+    if (componentPanelState.isOpen && componentPanelState.mode === 'edit') {
+      syncFormToNode(node, { mode: 'edit' });
     }
+    setStatus(`Selected ${node.id}`, 1200);
   } else {
+    if (componentPanelState.mode === 'edit') {
+      componentPanelState.editingNodeId = null;
+      updateComponentPanelSubtitle();
+    }
     updateSendButton();
   }
 });
@@ -1157,6 +1303,10 @@ view.on('edge:selection', (edge) => {
   closeNodeContextMenu();
   selectedEdgeId = edge?.id || null;
   selectedNodeId = null;
+  if (componentPanelState.mode === 'edit') {
+    componentPanelState.editingNodeId = null;
+    updateComponentPanelSubtitle();
+  }
   clearSelectedNodeClass();
   updateEdgeFields(edge);
   updateSendButton();
@@ -1239,7 +1389,7 @@ if (canvasShell) {
   const shouldIgnoreWheel = (target) => {
     if (!(target instanceof HTMLElement)) return false;
     return Boolean(target.closest(
-      '.input-bar, .hint-center, .status, .panel-expand, .modal, .app-panel, .download-modal, .download-overlay, .search-modal, .search-overlay'
+      '.input-bar, .component-panel, .component-panel-toggle, .hint-center, .status, .panel-expand, .modal, .app-panel, .download-modal, .download-overlay, .search-modal, .search-overlay'
     ));
   };
   canvasShell.addEventListener('wheel', (event) => {
@@ -1274,82 +1424,7 @@ async function handleSend() {
   if (!config) return;
 
   const values = readFormValues();
-  const targetNode = resolveTargetNode(config);
-  const followUpNode = getAiFollowUpNode();
-  if (followUpNode) {
-    await handleAiFollowUp(followUpNode);
-    return;
-  }
-
-  if (config.key === 'AI') {
-    const prompt = String(values.prompt || '').trim();
-    const provider = loadProvider();
-    const apiKey = readApiKey(provider);
-    const proxyBaseUrl = resolveAiProxyBaseUrl(provider);
-    if (!apiKey && proxyBaseUrl == null) {
-      setStatus('Add an API key in Model Matrix.', 1800);
-      return;
-    }
-    let didSetPending = false;
-    try {
-      const attachments = collectAiAttachments(values);
-      if (attachments.file && !attachments.kind) {
-        setStatus('Upload an image, audio, or text/code file.', 1800);
-        return;
-      }
-      const message = resolveAiMessage(prompt, attachments);
-      if (!message) {
-        setStatus('Enter a message or attach media.', 1600);
-        return;
-      }
-      const task = resolveAiTask(message, attachments);
-      const model = resolveAiModelForTask(provider, task);
-      setAiRequestState(true);
-      didSetPending = true;
-      setStatus('Sending to AI...', 0);
-      const result = await requestAiPlan({
-        provider,
-        apiKey,
-        proxyBaseUrl,
-        model,
-        message,
-        attachments
-      });
-      recordAiHistory({ message, response: result.text, provider, model, toolTrace: result?.toolTrace || null });
-      const plan = parseAiPlan(result.text);
-      if (!plan) {
-        console.warn('AI response not understood', result.text);
-        setStatus('AI response not understood.', 2000);
-        return;
-      }
-      const filteredPlan = filterAiPlanForAttachments(plan, attachments);
-      const outcome = applyAiPlan(filteredPlan, {
-        connectContext: currentComponentKey === 'AI' ? Array.from(aiContextNodeIds) : [],
-        ignorePosition: true
-      });
-      layoutNewNodesHierarchy(outcome.addedNodes, { rootId: selectedNodeId });
-      const primaryResultId = getPrimaryAiResultId(outcome);
-      const mediaNodeId = await addAiAttachmentNode(attachments);
-      if (mediaNodeId) {
-        outcome.addedNodes.push(mediaNodeId);
-        connectAttachmentToResult(mediaNodeId, primaryResultId, outcome);
-      }
-      addAiNotification(primaryResultId, outcome);
-      focusOnAiResult(primaryResultId, outcome);
-      const nodeCount = outcome.addedNodes.length + outcome.updatedNodes.length;
-      const edgeCount = outcome.addedEdges.length + outcome.updatedEdges.length;
-      const summary = `AI applied: ${nodeCount} node${nodeCount === 1 ? '' : 's'}, ${edgeCount} edge${edgeCount === 1 ? '' : 's'}.`;
-      clearFormInputs(config);
-      updateSendButton();
-      setStatus(outcome.errors.length ? `${summary} (with warnings)` : summary, 2200);
-    } catch (err) {
-      console.warn('AI request failed', err);
-      setStatus('AI request failed.', 1800);
-    } finally {
-      if (didSetPending) setAiRequestState(false);
-    }
-    return;
-  }
+  const targetNode = componentPanelState.mode === 'edit' ? resolveTargetNode(config) : null;
 
   if (config.key === 'CodeSnippet' && Array.isArray(values.files) && values.files.length) {
     await handleCodeSnippetFiles(config, values.files, targetNode);
@@ -1411,6 +1486,81 @@ async function handleSend() {
   clearFormInputs(config);
   updateSendButton();
   updateRecordButton();
+}
+
+async function handleAiSendFromComposer() {
+  const followUpNode = getAiFollowUpNode();
+  if (followUpNode) {
+    await handleAiFollowUp(followUpNode);
+    return;
+  }
+
+  const prompt = String(els.aiPromptInput?.value || '').trim();
+  const provider = loadProvider();
+  const apiKey = readApiKey(provider);
+  const proxyBaseUrl = resolveAiProxyBaseUrl(provider);
+  if (!apiKey && proxyBaseUrl == null) {
+    setStatus('Add an API key in Model Matrix.', 1800);
+    return;
+  }
+  let didSetPending = false;
+  try {
+    const attachments = collectAiAttachments({ media: aiComposerMediaFile });
+    if (attachments.file && !attachments.kind) {
+      setStatus('Upload an image, audio, or text/code file.', 1800);
+      return;
+    }
+    const message = resolveAiMessage(prompt, attachments);
+    if (!message) {
+      setStatus('Enter a message or attach media.', 1600);
+      return;
+    }
+    const task = resolveAiTask(message, attachments);
+    const model = resolveAiModelForTask(provider, task);
+    setAiRequestState(true);
+    didSetPending = true;
+    setStatus('Sending to AI...', 0);
+    const result = await requestAiPlan({
+      provider,
+      apiKey,
+      proxyBaseUrl,
+      model,
+      message,
+      attachments
+    });
+    recordAiHistory({ message, response: result.text, provider, model, toolTrace: result?.toolTrace || null });
+    const plan = parseAiPlan(result.text);
+    if (!plan) {
+      console.warn('AI response not understood', result.text);
+      setStatus('AI response not understood.', 2000);
+      return;
+    }
+    const filteredPlan = filterAiPlanForAttachments(plan, attachments);
+    const outcome = applyAiPlan(filteredPlan, {
+      connectContext: Array.from(aiContextNodeIds),
+      ignorePosition: true
+    });
+    layoutNewNodesHierarchy(outcome.addedNodes, { rootId: selectedNodeId });
+    const primaryResultId = getPrimaryAiResultId(outcome);
+    const mediaNodeId = await addAiAttachmentNode(attachments);
+    if (mediaNodeId) {
+      outcome.addedNodes.push(mediaNodeId);
+      connectAttachmentToResult(mediaNodeId, primaryResultId, outcome);
+    }
+    addAiNotification(primaryResultId, outcome);
+    focusOnAiResult(primaryResultId, outcome);
+    const nodeCount = outcome.addedNodes.length + outcome.updatedNodes.length;
+    const edgeCount = outcome.addedEdges.length + outcome.updatedEdges.length;
+    const summary = `AI applied: ${nodeCount} node${nodeCount === 1 ? '' : 's'}, ${edgeCount} edge${edgeCount === 1 ? '' : 's'}.`;
+    clearAiComposerInputs();
+    updateSendButton();
+    setStatus(outcome.errors.length ? `${summary} (with warnings)` : summary, 2200);
+  } catch (err) {
+    console.warn('AI request failed', err);
+    setStatus('AI request failed.', 1800);
+  } finally {
+    if (didSetPending) setAiRequestState(false);
+  }
 }
 
 async function buildComponentUpdate(config, values, node) {
@@ -1567,24 +1717,22 @@ function resetAiContext() {
   aiContextNodeIds.clear();
 }
 
-function toggleAiContextNode(node) {
-  if (!node) return;
-  if (aiContextNodeIds.has(node.id)) {
-    aiContextNodeIds.delete(node.id);
-    setStatus(`AI context: removed ${node.id} (${aiContextNodeIds.size})`, 1600);
-  } else {
-    aiContextNodeIds.add(node.id);
-    setStatus(`AI context: added ${node.id} (${aiContextNodeIds.size})`, 1600);
-  }
-  updateSendButton();
-}
-
-function syncFormToNode(node) {
+function syncFormToNode(node, options = {}) {
   const key = node.type === 'html-text' ? 'HtmlText' : node.component || null;
   const config = key ? COMPONENT_LOOKUP.get(key) : null;
-  if (!config) return;
+  if (!config || config.uiOnly) {
+    componentPanelState.editingNodeId = null;
+    setComponentPanelView('catalog');
+    updateComponentPanelSubtitle();
+    updateSendButton();
+    return;
+  }
   currentComponentKey = config.key;
-  els.componentPicker.value = config.key;
+  componentPanelState.mode = options.mode === 'edit' ? 'edit' : componentPanelState.mode;
+  componentPanelState.editingNodeId = options.mode === 'edit' ? node.id : componentPanelState.editingNodeId;
+  setComponentPanelView('editor');
+  updateActiveComponentCatalogItem(config.key);
+  updateComponentPanelSubtitle();
   renderForm(config, node);
   updateSendButton();
   updateRecordButton();
@@ -1598,8 +1746,7 @@ function renderForm(config, node) {
     fileNotes: {},
     fileChips: {},
     fileButtons: {},
-    assetName: node?.data?.assetName || '',
-    aiMediaFile: null
+    assetName: node?.data?.assetName || ''
   };
   if (els.nodeFields) {
     els.nodeFields.innerHTML = '';
@@ -1612,7 +1759,7 @@ function renderForm(config, node) {
     const wrap = document.createElement('div');
     wrap.className = 'input-field';
 
-    const hideFieldLabel = config.key === 'AI' && (field.key === 'prompt' || field.key === 'media');
+    const hideFieldLabel = false;
     if (!hideFieldLabel) {
       const label = document.createElement('label');
       label.textContent = field.label;
@@ -1623,12 +1770,17 @@ function renderForm(config, node) {
     if (field.type === 'textarea') {
       input = document.createElement('textarea');
       if (
-        config.key === 'AI'
-        || config.key === 'HtmlText'
+        config.key === 'HtmlText'
         || config.key === 'HtmlPreview'
+        || config.key === 'MermaidBlock'
+        || config.key === 'SvgBlock'
         || (config.key === 'CodeSnippet' && field.key === 'code')
       ) {
         wrap.classList.add('input-field--wide');
+        wrap.classList.add('input-field--editor');
+        if (config.key === 'CodeSnippet' && field.key === 'code') {
+          wrap.classList.add('input-field--editor-xl');
+        }
       }
     } else {
       input = document.createElement('input');
@@ -1653,18 +1805,8 @@ function renderForm(config, node) {
         }
       });
     }
-    if (config.key === 'AI' && field.key === 'prompt') {
-      input.addEventListener('keydown', (event) => {
-        if (event.key !== 'Enter') return;
-        if (!event.metaKey && !event.ctrlKey) return;
-        event.preventDefault();
-        if (input.value.trim() || currentForm?.aiMediaFile || currentForm?.inputs?.media?.files?.length) {
-          handleSend();
-        }
-      });
-    }
-
     if (field.type === 'file' && (field.note === 'asset' || field.note === 'ai-asset')) {
+      wrap.classList.add('input-field--file');
       input.className = 'input-file';
       const picker = document.createElement('div');
       picker.className = 'file-picker';
@@ -1715,6 +1857,7 @@ function renderForm(config, node) {
     }
 
     if (field.type === 'file') {
+      wrap.classList.add('input-field--file');
       const note = document.createElement('div');
       note.className = 'input-note';
       note.textContent = resolveInputNote(field, node);
@@ -1913,9 +2056,8 @@ function hasAssetSelection() {
 }
 
 function hasAiInput() {
-  if (!currentForm?.inputs) return false;
-  const prompt = String(currentForm.inputs.prompt?.value || '').trim();
-  const hasMedia = currentForm.inputs.media?.files?.length || currentForm.aiMediaFile;
+  const prompt = String(els.aiPromptInput?.value || '').trim();
+  const hasMedia = Boolean(aiComposerMediaFile || els.aiMediaInput?.files?.length);
   return Boolean(prompt || hasMedia);
 }
 
@@ -1955,33 +2097,50 @@ function setAiRequestState(active) {
   updateSendButton();
 }
 
-function updateSendButton() {
-  const config = currentComponentKey ? COMPONENT_LOOKUP.get(currentComponentKey) : null;
+function updateAiSendButton() {
+  if (!els.sendBtn) return;
   const followUpNode = getAiFollowUpNode();
   if (followUpNode) {
     els.sendBtn.textContent = 'Run';
     els.sendBtn.disabled = aiRequestPending || !hasAiFollowUpInput(followUpNode);
     return;
   }
-  if (config?.key === 'AI') {
-    els.sendBtn.textContent = 'Send';
-    els.sendBtn.disabled = aiRequestPending || !hasAiInput();
+  els.sendBtn.textContent = 'Send';
+  els.sendBtn.disabled = aiRequestPending || !hasAiInput();
+}
+
+function updateComponentSendButton() {
+  if (!els.componentSendBtn) return;
+  if (componentPanelState.view !== 'editor') {
+    els.componentSendBtn.textContent = 'Add';
+    els.componentSendBtn.disabled = true;
     return;
   }
-  const targetNode = config ? resolveTargetNode(config) : null;
-  els.sendBtn.textContent = targetNode ? 'Update' : 'Add';
+  const config = currentComponentKey ? COMPONENT_LOOKUP.get(currentComponentKey) : null;
+  if (!config || config.uiOnly) {
+    els.componentSendBtn.textContent = 'Add';
+    els.componentSendBtn.disabled = true;
+    return;
+  }
+  const targetNode = componentPanelState.mode === 'edit' && config ? resolveTargetNode(config) : null;
+  els.componentSendBtn.textContent = targetNode ? 'Update' : 'Add';
   if (requiresAsset(config)) {
-    els.sendBtn.disabled = !hasAssetSelection();
+    els.componentSendBtn.disabled = !hasAssetSelection();
   } else {
-    els.sendBtn.disabled = false;
+    els.componentSendBtn.disabled = false;
   }
 }
 
+function updateSendButton() {
+  updateAiSendButton();
+  updateComponentSendButton();
+}
+
 function updateAssetLayout(config) {
-  if (!els.sendBtn || !els.assetFields || !els.assetActions || !els.nodeFields) return;
+  if (!els.componentSendBtn || !els.assetFields || !els.assetActions || !els.nodeFields) return;
   const isCodeSnippet = config?.key === 'CodeSnippet';
-  if (els.inputBar) {
-    els.inputBar.classList.toggle('is-asset-hidden', isCodeSnippet);
+  if (els.componentEditor) {
+    els.componentEditor.classList.toggle('is-asset-hidden', isCodeSnippet);
   }
   if (els.assetGroup) {
     els.assetGroup.style.display = isCodeSnippet ? 'none' : '';
@@ -2012,8 +2171,8 @@ function updateAssetLayout(config) {
     if (!row.contains(actionWrap)) {
       row.appendChild(actionWrap);
     }
-    if (!actionWrap.contains(els.sendBtn)) {
-      actionWrap.appendChild(els.sendBtn);
+    if (!actionWrap.contains(els.componentSendBtn)) {
+      actionWrap.appendChild(els.componentSendBtn);
     }
     return;
   }
@@ -2027,8 +2186,7 @@ function updateAssetLayout(config) {
     row.remove();
   }
 
-  const inline = config?.key === 'AI'
-    || config?.assetType === 'audio'
+  const inline = config?.assetType === 'audio'
     || config?.assetType === 'video'
     || config?.assetType === 'image';
   if (els.assetGroup) {
@@ -2037,11 +2195,11 @@ function updateAssetLayout(config) {
 
   const picker = els.assetFields.querySelector('.file-picker');
   if (inline) {
-    if (picker && !picker.contains(els.sendBtn)) {
-      picker.appendChild(els.sendBtn);
+    if (picker && !picker.contains(els.componentSendBtn)) {
+      picker.appendChild(els.componentSendBtn);
     }
-  } else if (!els.assetActions.contains(els.sendBtn)) {
-    els.assetActions.appendChild(els.sendBtn);
+  } else if (!els.assetActions.contains(els.componentSendBtn)) {
+    els.assetActions.appendChild(els.componentSendBtn);
   }
 
   const recordVisible = Boolean(els.recordBtn) && els.recordBtn.style.display !== 'none';
@@ -2061,7 +2219,7 @@ function updateAssetLayout(config) {
   els.assetActions.style.display = inline ? 'none' : '';
 
   const actionWrap = els.nodeFields.querySelector('.input-field--action');
-  if (actionWrap && !actionWrap.contains(els.sendBtn)) {
+  if (actionWrap && !actionWrap.contains(els.componentSendBtn)) {
     actionWrap.remove();
   }
 }
@@ -2077,12 +2235,12 @@ function updateEdgeFields(edge) {
 }
 
 function updateMetaGroupVisibility() {
-  if (!els.metaGroup || !els.inputBar || !els.nodeFields || !els.edgeFields) return;
+  if (!els.metaGroup || !els.componentEditor || !els.nodeFields || !els.edgeFields) return;
   const hasNodeFields = els.nodeFields.children.length > 0;
   const edgeVisible = els.edgeFields.classList.contains('is-visible');
   const shouldShow = hasNodeFields || edgeVisible;
   els.metaGroup.style.display = shouldShow ? '' : 'none';
-  els.inputBar.classList.toggle('is-meta-hidden', !shouldShow);
+  els.componentEditor.classList.toggle('is-meta-hidden', !shouldShow);
 }
 
 function applyEdgeLabel() {
@@ -2428,39 +2586,143 @@ function clearFormInputs(config) {
     currentForm.fileChips.file.textContent = resolveFieldAssetChip(config, fileField, null);
     currentForm.assetName = '';
   }
-  if (config?.key === 'AI' && currentForm?.fileChips) {
-    Object.entries(currentForm.fileChips).forEach(([key, chip]) => {
-      const field = config.fields?.find((entry) => entry.key === key);
-      if (!field) return;
-      if (field.note === 'ai-asset') {
-        chip.textContent = '';
-        chip.classList.add('is-empty');
-      } else {
-        chip.textContent = resolveFieldAssetChip(config, field, null);
-      }
-    });
-    if (currentForm?.fileButtons) {
-      Object.entries(currentForm.fileButtons).forEach(([key, btn]) => {
-        const field = config.fields?.find((entry) => entry.key === key);
-        if (!field || field.note !== 'ai-asset') return;
-        const label = resolveFieldAssetLabel(config, field);
-        btn.title = `Upload ${label}`;
-        btn.classList.remove('has-file');
-      });
-    }
-    currentForm.aiMediaFile = null;
+}
+
+function updateActiveComponentCatalogItem(key) {
+  if (!els.componentCatalog) return;
+  const activeKey = String(key || '');
+  const items = els.componentCatalog.querySelectorAll('[data-component-key]');
+  items.forEach((item) => {
+    if (!(item instanceof HTMLElement)) return;
+    item.classList.toggle('is-active', item.dataset.componentKey === activeKey);
+  });
+}
+
+function setComponentPanelView(view) {
+  const next = view === 'editor' ? 'editor' : 'catalog';
+  componentPanelState.view = next;
+  const catalogSection = els.componentCatalog?.closest('.component-panel__catalog');
+  if (catalogSection instanceof HTMLElement) {
+    catalogSection.hidden = next !== 'catalog';
+  }
+  if (els.componentEditor) {
+    els.componentEditor.hidden = next !== 'editor';
+  }
+  if (els.componentPanelBack) {
+    els.componentPanelBack.hidden = next !== 'editor';
   }
 }
 
-function initComponentSelect() {
-  els.componentPicker.innerHTML = '';
-  COMPONENT_CONFIG.forEach((entry) => {
-    const option = document.createElement('option');
-    option.value = entry.key;
-    option.textContent = entry.label;
-    els.componentPicker.appendChild(option);
+function updateComponentPanelSubtitle() {
+  if (!els.componentPanelSubtitle) return;
+  if (componentPanelState.view !== 'editor') {
+    els.componentPanelSubtitle.textContent = 'Select a component to add.';
+    return;
+  }
+  const config = currentComponentKey ? COMPONENT_LOOKUP.get(currentComponentKey) : null;
+  if (!config) {
+    els.componentPanelSubtitle.textContent = 'Select a component.';
+    return;
+  }
+  if (componentPanelState.mode === 'edit' && componentPanelState.editingNodeId) {
+    els.componentPanelSubtitle.textContent = `Editing ${config.label} (${componentPanelState.editingNodeId})`;
+    return;
+  }
+  els.componentPanelSubtitle.textContent = `Add ${config.label}`;
+}
+
+function selectComponentForAdd(key, options = {}) {
+  const config = COMPONENT_LOOKUP.get(String(key || ''));
+  if (!config || config.uiOnly) return;
+  currentComponentKey = config.key;
+  componentPanelState.mode = 'add';
+  componentPanelState.editingNodeId = null;
+  setComponentPanelView('editor');
+  updateActiveComponentCatalogItem(config.key);
+  updateComponentPanelSubtitle();
+  renderForm(config, null);
+  updateSendButton();
+  updateRecordButton();
+  if (options.openPanel !== false) {
+    setComponentPanelOpen(true, { view: 'editor' });
+  }
+}
+
+function renderComponentCatalog() {
+  if (!els.componentCatalog) return;
+  els.componentCatalog.innerHTML = '';
+  const groups = getGroupedComponents({ includeUiOnly: false });
+  groups.forEach((entries, category) => {
+    const section = document.createElement('section');
+    section.className = 'component-catalog__group';
+
+    const title = document.createElement('div');
+    title.className = 'component-catalog__label';
+    title.textContent = category;
+    section.appendChild(title);
+
+    const list = document.createElement('div');
+    list.className = 'component-catalog__list';
+    entries.forEach((entry) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'component-catalog__item';
+      btn.dataset.componentKey = entry.key;
+      const icon = document.createElement('span');
+      icon.className = 'component-catalog__icon';
+      icon.innerHTML = getComponentIconSvg(entry.key);
+      btn.appendChild(icon);
+
+      const text = document.createElement('span');
+      text.className = 'component-catalog__text';
+      text.textContent = entry.label;
+      btn.appendChild(text);
+      list.appendChild(btn);
+    });
+    section.appendChild(list);
+    els.componentCatalog.appendChild(section);
   });
-  currentComponentKey = COMPONENT_CONFIG[0]?.key || null;
+}
+
+function initComponentPanelCatalog() {
+  renderComponentCatalog();
+  if (els.componentCatalog) {
+    els.componentCatalog.addEventListener('click', (event) => {
+      const target = event.target instanceof Element ? event.target.closest('[data-component-key]') : null;
+      if (!(target instanceof HTMLElement)) return;
+      const key = String(target.dataset.componentKey || '').trim();
+      if (!key) return;
+      selectComponentForAdd(key);
+    });
+  }
+  setComponentPanelView('catalog');
+  updateComponentPanelSubtitle();
+  updateSendButton();
+  updateRecordButton();
+  scheduleComponentPanelTogglePosition();
+}
+
+function setAiComposerMediaFile(file) {
+  aiComposerMediaFile = file instanceof File ? file : null;
+  if (els.aiUploadChip) {
+    els.aiUploadChip.textContent = aiComposerMediaFile ? aiComposerMediaFile.name : '';
+    els.aiUploadChip.classList.toggle('is-empty', !aiComposerMediaFile);
+  }
+  if (els.aiUploadBtn) {
+    els.aiUploadBtn.classList.toggle('has-file', Boolean(aiComposerMediaFile));
+    els.aiUploadBtn.title = aiComposerMediaFile ? aiComposerMediaFile.name : 'Upload file';
+  }
+  updateSendButton();
+}
+
+function clearAiComposerInputs() {
+  if (els.aiPromptInput) {
+    els.aiPromptInput.value = '';
+  }
+  if (els.aiMediaInput) {
+    els.aiMediaInput.value = '';
+  }
+  setAiComposerMediaFile(null);
 }
 
 function getNodeIdFromEventTarget(target) {
@@ -2815,12 +3077,15 @@ function editNodeContextTarget() {
     return;
   }
   view.selectNode(nodeId);
-  syncFormToNode(node);
+  componentPanelState.mode = 'edit';
+  componentPanelState.editingNodeId = nodeId;
+  setComponentPanelOpen(true, { view: 'editor' });
+  syncFormToNode(node, { mode: 'edit' });
   setStatus('Node ready to edit.', 1400);
 }
 
 function applyContextMenuConfig() {
-  const addItems = COMPONENT_CONFIG.filter((entry) => !entry.uiOnly).map((entry) => ({
+  const addItems = getRegisteredComponents({ includeUiOnly: false }).map((entry) => ({
     id: `add-${entry.key}`,
     label: entry.label,
     nodeType: entry.nodeType || 'html',
@@ -4425,7 +4690,9 @@ function buildAiPrompt(message, context = {}) {
 }
 
 function collectAiAttachments(values) {
-  const file = values.media instanceof File ? values.media : currentForm?.aiMediaFile || null;
+  const file = values.media instanceof File
+    ? values.media
+    : (aiComposerMediaFile instanceof File ? aiComposerMediaFile : (els.aiMediaInput?.files?.[0] || null));
   const kind = file ? classifyAiFile(file) : null;
   return { file, kind };
 }
@@ -5129,6 +5396,7 @@ function addAiNotification(targetId, outcome) {
   const nodeCount = outcome?.addedNodes?.length || outcome?.updatedNodes?.length ? (outcome.addedNodes.length + outcome.updatedNodes.length) : 0;
   const label = nodeCount > 1 ? `AI response ready (${nodeCount} nodes)` : 'AI response ready';
   view.addNotification({ nodeId: targetId, label });
+  scheduleComponentPanelTogglePosition();
 }
 
 function collapseNotificationPanel() {
@@ -5139,6 +5407,7 @@ function collapseNotificationPanel() {
   }
   if (root) root.classList.add('is-collapsed');
   if (icon) icon.setAttribute('aria-expanded', 'false');
+  scheduleComponentPanelTogglePosition();
 }
 
 function fitContentToView() {
@@ -6154,14 +6423,9 @@ async function toggleRecording() {
 }
 
 async function handleRecordedAudio(file) {
-  const aiConfig = COMPONENT_LOOKUP.get('AI');
-  if (currentComponentKey === 'AI' && aiConfig) {
-    attachRecordedAudioToAi(file, aiConfig);
-    return;
-  }
   const config = COMPONENT_LOOKUP.get('AudioPlayer');
   if (!config) return;
-  const targetNode = resolveTargetNode(config);
+  const targetNode = componentPanelState.mode === 'edit' ? resolveTargetNode(config) : null;
   if (targetNode) {
     await attachAssetToNode(targetNode.id, file, targetNode, config);
     setStatus('Recorded audio attached.');
@@ -6177,34 +6441,6 @@ async function handleRecordedAudio(file) {
   });
   if (id) await attachAssetToNode(id, file, null, config);
   setStatus('Recorded audio added.');
-}
-
-function attachRecordedAudioToAi(file, config) {
-  const input = currentForm?.inputs?.media;
-  if (!input) {
-    setStatus('Open the AI panel to attach the recording.', 1800);
-    return;
-  }
-  if (currentForm) {
-    currentForm.aiMediaFile = file;
-  }
-  const field = config.fields?.find((entry) => entry.key === 'media') || null;
-  let assigned = false;
-  if (typeof DataTransfer !== 'undefined') {
-    const transfer = new DataTransfer();
-    transfer.items.add(file);
-    input.files = transfer.files;
-    assigned = input.files?.length > 0;
-  }
-  if (assigned) {
-    updateFileNote(field || { key: 'media', note: 'ai-asset', assetLabel: 'file' }, input, null);
-  } else if (currentForm?.fileButtons?.media) {
-    const btn = currentForm.fileButtons.media;
-    btn.title = file.name;
-    btn.classList.add('has-file');
-  }
-  updateSendButton();
-  setStatus('Recorded audio ready for AI.', 1600);
 }
 
 function openDb() {
@@ -6639,6 +6875,84 @@ function setSettingsPanelOpen(open) {
   }
 }
 
+function updateComponentPanelTogglePosition() {
+  if (!canvasShell) return;
+  const toggle = els.componentPanelToggle;
+  const hint = els.hintCenter;
+  const shellRect = canvasShell.getBoundingClientRect();
+  const notifIcon = view?._notifIcon || canvasShell.querySelector('.ew-notif-icon');
+  const gap = 8;
+  const margin = 16;
+
+  const applyLeftTop = (el, left, top) => {
+    if (!el) return;
+    el.style.left = `${Math.max(10, Math.round(left))}px`;
+    el.style.top = `${Math.max(10, Math.round(top))}px`;
+    el.style.right = 'auto';
+  };
+
+  if (notifIcon instanceof HTMLElement) {
+    const notifRect = notifIcon.getBoundingClientRect();
+    if (notifRect.width > 0 && notifRect.height > 0) {
+      const top = notifRect.top - shellRect.top;
+      let nextRightEdge = notifRect.left - shellRect.left - gap;
+      if (toggle) {
+        const toggleWidth = toggle.offsetWidth || 34;
+        const toggleLeft = nextRightEdge - toggleWidth;
+        applyLeftTop(toggle, toggleLeft, top);
+        nextRightEdge = toggleLeft - gap;
+      }
+      if (hint) {
+        const hintWidth = hint.offsetWidth || 28;
+        const hintLeft = nextRightEdge - hintWidth;
+        applyLeftTop(hint, hintLeft, top);
+      }
+      return;
+    }
+  }
+
+  if (toggle) {
+    toggle.style.left = '';
+    toggle.style.right = `${margin}px`;
+    toggle.style.top = `${margin}px`;
+  }
+  if (hint) {
+    const toggleWidth = toggle?.offsetWidth || 34;
+    hint.style.left = '';
+    hint.style.right = `${margin + toggleWidth + gap}px`;
+    hint.style.top = `${margin}px`;
+  }
+}
+
+function scheduleComponentPanelTogglePosition() {
+  if (componentPanelToggleRaf) return;
+  componentPanelToggleRaf = window.requestAnimationFrame(() => {
+    componentPanelToggleRaf = 0;
+    updateComponentPanelTogglePosition();
+  });
+}
+
+function setComponentPanelOpen(open, options = {}) {
+  const isOpen = Boolean(open);
+  componentPanelState.isOpen = isOpen;
+  if (els.componentPanel) {
+    els.componentPanel.hidden = !isOpen;
+    els.componentPanel.classList.toggle('is-open', isOpen);
+  }
+  if (els.componentPanelToggle) {
+    els.componentPanelToggle.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+    els.componentPanelToggle.classList.toggle('active', isOpen);
+  }
+  if (isOpen) {
+    setComponentPanelView(options.view || componentPanelState.view || 'catalog');
+  }
+  updateComponentPanelSubtitle();
+  scheduleComponentPanelTogglePosition();
+  if (options.persist !== false) {
+    saveCollapseState(COMPONENT_PANEL_STATE_KEY, isOpen);
+  }
+}
+
 function restoreUiState() {
   const panelCollapsed = readCollapseState(PANEL_STATE_KEY);
   if (appShell && panelCollapsed) {
@@ -6651,6 +6965,10 @@ function restoreUiState() {
   if (els.hintCenter && hintCollapsed) {
     els.hintCenter.classList.add('is-collapsed');
   }
+  const componentPanelOpen = hasStoredCollapseState(COMPONENT_PANEL_STATE_KEY)
+    ? readCollapseState(COMPONENT_PANEL_STATE_KEY)
+    : true;
+  setComponentPanelOpen(componentPanelOpen, { persist: false, view: 'catalog' });
   setSettingsPanelOpen(false);
 }
 
@@ -7624,7 +7942,14 @@ async function initApp() {
   setTheme(loadTheme());
   setEdgeStyle(loadEdgeStyle());
   updateEdgeToggle();
-  renderForm(COMPONENT_CONFIG[0], null);
+  setAiComposerMediaFile(null);
+  const defaultConfig = getDefaultComponentConfig();
+  if (defaultConfig) {
+    currentComponentKey = defaultConfig.key;
+    renderForm(defaultConfig, null);
+    updateActiveComponentCatalogItem(defaultConfig.key);
+    updateComponentPanelSubtitle();
+  }
   updateSendButton();
   updateRecordButton();
   updateSearchButton();
@@ -7837,6 +8162,14 @@ function patchWorkspacePersistence() {
 function readCollapseState(key) {
   try {
     return localStorage.getItem(key) === 'true';
+  } catch (err) {
+    return false;
+  }
+}
+
+function hasStoredCollapseState(key) {
+  try {
+    return localStorage.getItem(key) !== null;
   } catch (err) {
     return false;
   }
