@@ -133,11 +133,14 @@ Both board and node FTS tables are queried independently with `bm25(...)` rankin
   - default: `25`
   - min: `1`
   - max: `100`
+- `projectId` (optional): restrict results to a single project id
+- `boardId` (optional): restrict results to a single board id
+  - requires `projectId`
 
 ### Request Example
 
 ```http
-GET /api/search?q=agent%20canvas&limit=50
+GET /api/search?q=agent%20canvas&limit=50&projectId=mMTX8fHwfJpl-rYv&boardId=rArko8S_oqWxz5gB
 ```
 
 ### Success Response (200)
@@ -145,6 +148,10 @@ GET /api/search?q=agent%20canvas&limit=50
 ```json
 {
   "query": "agent canvas",
+  "filters": {
+    "projectId": "mMTX8fHwfJpl-rYv",
+    "boardId": "rArko8S_oqWxz5gB"
+  },
   "count": 2,
   "results": [
     {
@@ -175,6 +182,8 @@ GET /api/search?q=agent%20canvas&limit=50
   - missing `q`
   - normalized query becomes empty
   - invalid FTS query input
+  - invalid `projectId` or `boardId`
+  - `boardId` provided without `projectId`
 - `503 SearchUnavailable`
   - search DB could not be initialized
 
@@ -195,6 +204,13 @@ Client behavior in `app/app.js`:
 
 - input is debounced by `280ms`
 - request sent to `/api/search` with `limit=50`
+- query supports inline scope tokens:
+  - `project:<id>`
+  - `board:<id>` (must be paired with `project:<id>`)
+- search panel scope toggles:
+  - `Current project`
+  - `Current board` (implies current project)
+- scope toggles override inline tokens when both are present
 - results render as clickable board/node items
 - clicking a result:
   - activates target project

@@ -1432,8 +1432,17 @@ html[data-theme="light"] .search-backdrop {
 }
 
 .search-input {
-    display: flex;
-    justify-content: center;
+    display: grid;
+    grid-template-columns: 1fr;
+    grid-template-areas:
+        'input'
+        'filters'
+        'note';
+    align-items: stretch;
+    column-gap: 0;
+    row-gap: 8px;
+    width: min(640px, 100%);
+    margin: 0 auto;
 }
 
 .download-search input {
@@ -1449,8 +1458,9 @@ html[data-theme="light"] .search-backdrop {
 }
 
 .search-input input {
+    grid-area: input;
     width: 100%;
-    max-width: 640px;
+    max-width: none;
     min-height: 42px;
     border-radius: 12px;
     border: 1px solid color-mix(in oklab, var(--app-border) 70%, rgba(255, 255, 255, 0.12));
@@ -1458,6 +1468,7 @@ html[data-theme="light"] .search-backdrop {
     color: var(--app-text);
     padding: 8px 12px;
     font-size: 0.8rem;
+    justify-self: stretch;
 }
 
 .download-search input:focus {
@@ -1468,6 +1479,64 @@ html[data-theme="light"] .search-backdrop {
 .search-input input:focus {
     outline: 2px solid color-mix(in oklab, var(--app-accent) 60%, transparent);
     outline-offset: 1px;
+}
+
+.search-filters {
+    grid-area: filters;
+    display: flex;
+    justify-content: flex-start;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    min-width: 0;
+}
+
+.search-scope {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    border: 0;
+    background: transparent;
+    box-shadow: none;
+    padding: 0;
+    color: var(--app-muted);
+    font-size: 0.58rem;
+    letter-spacing: 0.05em;
+    line-height: 1;
+    text-transform: uppercase;
+    cursor: pointer;
+}
+
+.search-scope input {
+    accent-color: var(--app-action-color);
+    width: 12px;
+    height: 12px;
+    margin: 0;
+    box-shadow: none;
+}
+
+.search-scope input:disabled {
+    cursor: not-allowed;
+}
+
+.search-scope input:disabled + span {
+    opacity: 0.68;
+}
+
+.search-scope-note {
+    grid-area: note;
+    min-height: 1.2em;
+    text-align: left;
+    color: var(--app-muted);
+    font-size: 0.62rem;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+}
+
+@media (max-width: 760px) {
+    .search-filters {
+        flex-wrap: wrap;
+    }
 }
 
 .download-grid {
@@ -1681,6 +1750,12 @@ html[data-theme="light"] .download-search input,
 html[data-theme="light"] .search-input input {
     background: rgba(255, 255, 255, 0.9);
     border-color: color-mix(in oklab, var(--app-border) 60%, rgba(255, 255, 255, 0.8));
+}
+
+html[data-theme="light"] .search-scope {
+    border: 0;
+    background: transparent;
+    box-shadow: none;
 }
 
 html[data-theme="light"] .download-card {

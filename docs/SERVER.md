@@ -170,7 +170,9 @@ Native seed folders may include optional `seed.config.json` with read-only defau
 
 ### Search
 
-- `GET /api/search?q=<query>&limit=<n>`
+- `GET /api/search?q=<query>&limit=<n>&projectId=<projectId>&boardId=<boardId>`
+  - `projectId` is optional
+  - `boardId` is optional, but only valid when `projectId` is also provided
 
 Detailed indexing and payload contract: `docs/SEARCH.md`
 

@@ -1970,6 +1970,22 @@ async function handleApi(req, res, url) {
       sendJson(res, 400, { error: 'InvalidRequest', message: 'Missing search query.' });
       return;
     }
+    const projectIdRaw = String(url.searchParams.get('projectId') || '').trim();
+    const boardIdRaw = String(url.searchParams.get('boardId') || '').trim();
+    const projectId = projectIdRaw || null;
+    const boardId = boardIdRaw || null;
+    if (boardId && !projectId) {
+      sendJson(res, 400, { error: 'InvalidRequest', message: 'Board filter requires project id.' });
+      return;
+    }
+    if (projectId && !isValidId(projectId)) {
+      sendJson(res, 400, { error: 'InvalidRequest', message: 'Invalid project id.' });
+      return;
+    }
+    if (boardId && !isValidId(boardId)) {
+      sendJson(res, 400, { error: 'InvalidRequest', message: 'Invalid board id.' });
+      return;
+    }
     const limitRaw = Number.parseInt(String(url.searchParams.get('limit') || '25'), 10);
     const limit = Number.isFinite(limitRaw)
       ? Math.max(1, Math.min(SEARCH_MAX_LIMIT, limitRaw))
@@ -1989,6 +2005,20 @@ async function handleApi(req, res, url) {
     }
     try {
       const perTypeLimit = Math.min(limit, SEARCH_MAX_LIMIT);
+      const boardScopeClauses = [];
+      const boardScopeParams = [ftsQuery];
+      if (projectId) {
+        boardScopeClauses.push('AND board_fts.project_id = ?');
+        boardScopeParams.push(projectId);
+      }
+      if (boardId) {
+        boardScopeClauses.push('AND board_fts.board_id = ?');
+        boardScopeParams.push(boardId);
+      }
+      boardScopeParams.push(perTypeLimit);
+      const boardScopeSql = boardScopeClauses.length
+        ? `\n        ${boardScopeClauses.join('\n        ')}`
+        : '';
       const boardRows = db.prepare(`
         SELECT
           board_fts.project_id AS projectId,
@@ -2001,9 +2031,25 @@ async function handleApi(req, res, url) {
           ON board_meta.project_id = board_fts.project_id
           AND board_meta.board_id = board_fts.board_id
         WHERE board_fts MATCH ?
+        ${boardScopeSql}
         ORDER BY score
         LIMIT ?
-      `).all(ftsQuery, perTypeLimit);
+      `).all(...boardScopeParams);
+
+      const nodeScopeClauses = [];
+      const nodeScopeParams = [ftsQuery];
+      if (projectId) {
+        nodeScopeClauses.push('AND node_fts.project_id = ?');
+        nodeScopeParams.push(projectId);
+      }
+      if (boardId) {
+        nodeScopeClauses.push('AND node_fts.board_id = ?');
+        nodeScopeParams.push(boardId);
+      }
+      nodeScopeParams.push(perTypeLimit);
+      const nodeScopeSql = nodeScopeClauses.length
+        ? `\n        ${nodeScopeClauses.join('\n        ')}`
+        : '';
 
       const nodeRows = db.prepare(`
         SELECT
@@ -2023,9 +2069,10 @@ async function handleApi(req, res, url) {
           ON board_meta.project_id = node_fts.project_id
           AND board_meta.board_id = node_fts.board_id
         WHERE node_fts MATCH ?
+        ${nodeScopeSql}
         ORDER BY score
         LIMIT ?
-      `).all(ftsQuery, perTypeLimit);
+      `).all(...nodeScopeParams);
 
       const boardResults = boardRows.map((row) => ({
         type: 'board',
@@ -2056,6 +2103,10 @@ async function handleApi(req, res, url) {
 
       sendJson(res, 200, {
         query: rawQuery,
+        filters: {
+          projectId: projectId || null,
+          boardId: boardId || null
+        },
         count: results.length,
         results
       });

@@ -62,6 +62,9 @@ const els = {
   searchOverlay: document.getElementById('searchOverlay'),
   searchClose: document.getElementById('searchClose'),
   searchInput: document.getElementById('searchInput'),
+  searchScopeProject: document.getElementById('searchScopeProject'),
+  searchScopeBoard: document.getElementById('searchScopeBoard'),
+  searchScopeNote: document.getElementById('searchScopeNote'),
   searchResults: document.getElementById('searchResults'),
   importFile: document.getElementById('importFile'),
   btnNew: document.getElementById('btnNew'),
@@ -170,6 +173,7 @@ const ACTIVE_BOARD_KEY_LEGACY = 'elenweave_active_board';
 const ACTIVE_BOARD_KEY_PREFIX = 'elenweave_active_board::';
 const ACTIVE_PROJECT_KEY = 'elenweave_active_project';
 const LOCAL_FORK_ACTIVE_KEY = 'elenweave_local_fork_active';
+const SEARCH_FILTER_ID_PATTERN = /^[A-Za-z0-9_-]{8,64}$/;
 const RUNTIME_CONFIG = (() => {
   try {
     const raw = window.__ELENWEAVE_RUNTIME__;
@@ -1064,6 +1068,14 @@ els.searchInput?.addEventListener('input', (event) => {
   const target = event.target;
   if (!(target instanceof HTMLInputElement)) return;
   scheduleSearch(target.value);
+});
+els.searchScopeProject?.addEventListener('change', () => {
+  syncSearchScopeControls();
+  rerunSearchFromScopeControls();
+});
+els.searchScopeBoard?.addEventListener('change', () => {
+  syncSearchScopeControls();
+  rerunSearchFromScopeControls();
 });
 els.searchResults?.addEventListener('click', (event) => {
   const target = event.target instanceof Element ? event.target.closest('.search-result') : null;
@@ -7401,6 +7413,7 @@ function setSearchPanelOpen(open) {
   els.searchOverlay.hidden = !isOpen;
   if (isOpen) {
     updateSearchButton();
+    syncSearchScopeControls();
     if (els.searchInput) {
       els.searchInput.value = searchQuery;
       els.searchInput.focus();
@@ -7408,9 +7421,183 @@ function setSearchPanelOpen(open) {
     if (searchQuery) {
       void runSearch(searchQuery);
     } else {
+      setSearchScopeNote(describeSearchScopeFromControls());
       renderSearchStatus('Type to search.');
     }
   }
+}
+
+function syncSearchScopeControls() {
+  if (!els.searchScopeProject || !els.searchScopeBoard) return;
+  if (els.searchScopeBoard.checked) {
+    els.searchScopeProject.checked = true;
+    els.searchScopeProject.disabled = true;
+    return;
+  }
+  els.searchScopeProject.disabled = false;
+}
+
+function describeSearchScopeFromControls() {
+  if (els.searchScopeBoard?.checked) {
+    return 'Scoped to current board.';
+  }
+  if (els.searchScopeProject?.checked) {
+    return 'Scoped to current project.';
+  }
+  return '';
+}
+
+function rerunSearchFromScopeControls() {
+  const queryValue = els.searchInput?.value ?? searchQuery;
+  if (String(queryValue || '').trim()) {
+    scheduleSearch(queryValue);
+    return;
+  }
+  setSearchScopeNote(describeSearchScopeFromControls());
+  renderSearchStatus('Type to search.');
+}
+
+function setSearchScopeNote(text) {
+  if (!els.searchScopeNote) return;
+  const value = String(text || '').trim();
+  els.searchScopeNote.textContent = value;
+  els.searchScopeNote.hidden = !value;
+}
+
+function buildSearchScopeNote(scopeLabel, ignoredTokenFilters = false) {
+  const parts = [];
+  if (scopeLabel) parts.push(scopeLabel);
+  if (ignoredTokenFilters) {
+    parts.push('Inline project:/board: filters ignored because scope toggles are enabled.');
+  }
+  return parts.join(' ');
+}
+
+function parseSearchQueryFilters(rawQuery, options = {}) {
+  const strictIds = options.strictIds !== false;
+  const parts = String(rawQuery || '')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  const queryParts = [];
+  let tokenProjectId = null;
+  let tokenBoardId = null;
+  for (const part of parts) {
+    const match = part.match(/^(project|board):(.+)$/i);
+    if (!match) {
+      queryParts.push(part);
+      continue;
+    }
+    const kind = String(match[1] || '').toLowerCase();
+    const value = String(match[2] || '').trim();
+    if (!SEARCH_FILTER_ID_PATTERN.test(value)) {
+      if (!strictIds) {
+        continue;
+      }
+      return {
+        query: queryParts.join(' ').trim(),
+        tokenProjectId: null,
+        tokenBoardId: null,
+        error: `Invalid ${kind} filter id.`
+      };
+    }
+    if (kind === 'project') {
+      tokenProjectId = value;
+    } else {
+      tokenBoardId = value;
+    }
+  }
+  return {
+    query: queryParts.join(' ').trim(),
+    tokenProjectId,
+    tokenBoardId,
+    error: ''
+  };
+}
+
+function resolveSearchRequest(rawQuery) {
+  const usingCurrentBoard = Boolean(els.searchScopeBoard?.checked);
+  const usingCurrentProject = Boolean(els.searchScopeProject?.checked);
+  const parsed = parseSearchQueryFilters(rawQuery, {
+    strictIds: !(usingCurrentBoard || usingCurrentProject)
+  });
+  if (parsed.error) {
+    return {
+      query: '',
+      projectId: null,
+      boardId: null,
+      scopeLabel: '',
+      ignoredTokenFilters: false,
+      error: parsed.error
+    };
+  }
+  const ignoredTokenFilters = Boolean(
+    (parsed.tokenProjectId || parsed.tokenBoardId)
+    && (usingCurrentBoard || usingCurrentProject)
+  );
+
+  let projectId = null;
+  let boardId = null;
+  let scopeLabel = '';
+
+  if (usingCurrentBoard) {
+    const currentProjectId = String(activeProjectId || '').trim();
+    const currentBoardId = String(activeBoardId || '').trim();
+    if (!currentProjectId || !currentBoardId) {
+      return {
+        query: parsed.query,
+        projectId: null,
+        boardId: null,
+        scopeLabel: '',
+        ignoredTokenFilters,
+        error: 'Current board filter requires an active board.'
+      };
+    }
+    projectId = currentProjectId;
+    boardId = currentBoardId;
+    scopeLabel = 'Scoped to current board.';
+  } else if (usingCurrentProject) {
+    const currentProjectId = String(activeProjectId || '').trim();
+    if (!currentProjectId) {
+      return {
+        query: parsed.query,
+        projectId: null,
+        boardId: null,
+        scopeLabel: '',
+        ignoredTokenFilters,
+        error: 'Current project filter requires an active project.'
+      };
+    }
+    projectId = currentProjectId;
+    scopeLabel = 'Scoped to current project.';
+  } else {
+    projectId = parsed.tokenProjectId || null;
+    boardId = parsed.tokenBoardId || null;
+    if (boardId && !projectId) {
+      return {
+        query: parsed.query,
+        projectId: null,
+        boardId: null,
+        scopeLabel: '',
+        ignoredTokenFilters,
+        error: 'Board filter requires project filter. Use project:<id> with board:<id>.'
+      };
+    }
+    if (boardId) {
+      scopeLabel = `Scoped to board ${boardId}.`;
+    } else if (projectId) {
+      scopeLabel = `Scoped to project ${projectId}.`;
+    }
+  }
+
+  return {
+    query: parsed.query,
+    projectId,
+    boardId,
+    scopeLabel,
+    ignoredTokenFilters,
+    error: ''
+  };
 }
 
 function resolveProjectName(projectId) {
@@ -7493,16 +7680,36 @@ async function runSearch(query) {
   const trimmed = String(query || '').trim();
   searchQuery = trimmed;
   if (!trimmed) {
+    setSearchScopeNote(describeSearchScopeFromControls());
     renderSearchStatus('Type to search.');
     return;
   }
   if (!IS_SERVER_MODE || forceClientMode) {
+    setSearchScopeNote('');
     renderSearchStatus('Search requires server mode.');
+    return;
+  }
+  const resolved = resolveSearchRequest(trimmed);
+  if (resolved.error) {
+    setSearchScopeNote('');
+    renderSearchStatus(resolved.error);
+    return;
+  }
+  const scopeNote = buildSearchScopeNote(resolved.scopeLabel, resolved.ignoredTokenFilters);
+  setSearchScopeNote(scopeNote);
+  if (!resolved.query) {
+    renderSearchStatus('Type to search.');
     return;
   }
   renderSearchStatus('Searching...');
   try {
-    const params = new URLSearchParams({ q: trimmed, limit: '50' });
+    const params = new URLSearchParams({ q: resolved.query, limit: '50' });
+    if (resolved.projectId) {
+      params.set('projectId', resolved.projectId);
+    }
+    if (resolved.boardId) {
+      params.set('boardId', resolved.boardId);
+    }
     const payload = await apiFetch(`/api/search?${params.toString()}`);
     const results = Array.isArray(payload?.results) ? payload.results : [];
     renderSearchResults(results);
