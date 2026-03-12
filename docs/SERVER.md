@@ -2,6 +2,8 @@
 
 This app includes a lightweight Node.js server that hosts the UI and exposes a project-scoped board API.
 
+For Codex repository assistant details (architecture, thread tracking, diagnostics, tuning/env vars), see `docs/CODEX_INTEGRATION.md`.
+
 ## Where it lives
 
 `server/index.js`
@@ -34,6 +36,8 @@ ELENWEAVE_DATA_DIR=/path/to/shared-store npm run server
 OPENAI_API_KEY=... GEMINI_API_KEY=... npm run server
 ELENWEAVE_EXPERIMENTAL_HAND_CONTROLS=off npm run server
 ELENWEAVE_PUBLIC_CATALOG_URL=https://example.com/catalog.json npm run server
+ELENWEAVE_ATOMIC_WRITE_RENAME_RETRIES=8 ELENWEAVE_ATOMIC_WRITE_RENAME_RETRY_MS=40 npm run server
+ELENWEAVE_LOCK_TIMEOUT_MS=5000 ELENWEAVE_LOCK_RETRY_MS=50 ELENWEAVE_LOCK_STALE_MS=120000 npm run server
 ```
 
 CLI equivalents:
@@ -71,6 +75,17 @@ Model env overrides (still supported):
 
 - `ELENWEAVE_OPENAI_MODEL` (alias: `ELENWEAVE_OPENAI_DEFAULT_MODEL`)
 - `ELENWEAVE_GEMINI_MODEL` (alias: `ELENWEAVE_GEMINI_DEFAULT_MODEL`)
+
+Atomic write retry tuning (useful on Windows file-lock contention):
+
+- `ELENWEAVE_ATOMIC_WRITE_RENAME_RETRIES` (default: `8`)
+- `ELENWEAVE_ATOMIC_WRITE_RENAME_RETRY_MS` (default: `40`)
+
+Lock file tuning (board/project lock acquisition):
+
+- `ELENWEAVE_LOCK_TIMEOUT_MS` (default: `5000`)
+- `ELENWEAVE_LOCK_RETRY_MS` (default: `50`)
+- `ELENWEAVE_LOCK_STALE_MS` (default: `max(LOCK_TIMEOUT_MS * 6, 120000)`)
 
 ## Storage location
 
@@ -151,6 +166,34 @@ Native seed folders may include optional `seed.config.json` with read-only defau
 - `GET /api/projects/:projectId`
 - `PATCH /api/projects/:projectId`
 - `DELETE /api/projects/:projectId`
+
+`POST /api/projects` accepts optional repository bootstrap fields:
+
+```json
+{
+  "name": "Project name",
+  "repositoryUrl": "https://github.com/owner/repo",
+  "createBoards": true
+}
+```
+
+When `repositoryUrl` is provided, the server records repository metadata for the project and queues clone/index jobs under `<data-root>/repos/<projectId>`.
+
+### Repository assistant (project scoped)
+
+- `POST /api/projects/:projectId/repository/query` (JSON body: `question`)
+- `POST /api/projects/:projectId/repository/resync`
+- `POST /api/projects/:projectId/repository/rebuild-guide`
+- `GET /api/projects/:projectId/repository/health`
+- `GET /api/debug/jobs` (global worker diagnostics)
+
+Notes:
+
+- `repository/query` is SDK-backed via `server/codex_client.js` and persists `codexThreadId` on the project for multi-turn continuity.
+- `repository/health` returns clone/git checks, Codex runtime readiness, active thread presence, and effective Codex tuning values used for thread creation.
+- `repository/resync` reclones/pulls repository metadata (sync worker) and re-queues Codex indexing when project requests guide generation.
+- `repository/rebuild-guide` queues a dedicated Codex indexing job to regenerate repository docs + guide boards.
+- `api/debug/jobs` returns queue/worker state for repository sync jobs, Codex indexing jobs, and search indexing jobs.
 
 ### Boards (project scoped)
 
@@ -269,6 +312,29 @@ Boards can be inlined:
   }
 }
 ```
+
+## Codex tuning (server environment)
+
+Repository assistant queries use Codex SDK and read tuning from server env:
+
+- `ELENWEAVE_CODEX_MODEL` (optional model override)
+- `ELENWEAVE_CODEX_SANDBOX_MODE` (alias `ELENWEAVE_CODEX_SANDBOX`)
+  - values: `read-only`, `workspace-write`, `danger-full-access`
+  - default: `read-only`
+- `ELENWEAVE_CODEX_APPROVAL_POLICY` (alias `ELENWEAVE_CODEX_APPROVAL`)
+  - values: `never`, `on-request`, `on-failure`, `untrusted`
+  - default: `never`
+- `ELENWEAVE_CODEX_REASONING`
+  - values: `minimal`, `low`, `medium`, `high`, `xhigh`
+  - default: `medium`
+- `ELENWEAVE_CODEX_WEB_SEARCH_MODE`
+  - values: `disabled`, `cached`, `live`
+  - default: `disabled`
+- `ELENWEAVE_CODEX_NETWORK_ACCESS`
+  - values: `1|true|yes|on` enable network; anything else disables
+  - default: disabled
+
+If `ELENWEAVE_CODEX_MODEL` is unset, model resolution falls back to OpenAI server defaults (`ELENWEAVE_OPENAI_MODEL`, `ELENWEAVE_OPENAI_DEFAULT_MODEL`, configured default model).
 
 ## Notes
 

@@ -66,13 +66,27 @@ const els = {
   searchScopeBoard: document.getElementById('searchScopeBoard'),
   searchScopeNote: document.getElementById('searchScopeNote'),
   searchResults: document.getElementById('searchResults'),
+  repoOverlay: document.getElementById('repoOverlay'),
+  repoClose: document.getElementById('repoClose'),
+  repoScopeLabel: document.getElementById('repoScopeLabel'),
+  repoStatus: document.getElementById('repoStatus'),
+  repoDiagnostics: document.getElementById('repoDiagnostics'),
+  repoQuestionInput: document.getElementById('repoQuestionInput'),
+  repoAskBtn: document.getElementById('repoAskBtn'),
+  repoResults: document.getElementById('repoResults'),
   importFile: document.getElementById('importFile'),
   btnNew: document.getElementById('btnNew'),
   btnSortBoards: document.getElementById('btnSortBoards'),
   btnShareBoard: document.getElementById('btnShareBoard'),
   btnShareLink: document.getElementById('btnShareLink'),
   btnSearch: document.getElementById('btnSearch'),
+  btnRepoAssistant: document.getElementById('btnRepoAssistant'),
+  btnJobMonitor: document.getElementById('btnJobMonitor'),
   btnDeleteBoard: document.getElementById('btnDeleteBoard'),
+  jobMonitor: document.getElementById('jobMonitor'),
+  jobMonitorClose: document.getElementById('jobMonitorClose'),
+  jobMonitorMeta: document.getElementById('jobMonitorMeta'),
+  jobMonitorBody: document.getElementById('jobMonitorBody'),
   componentPanelToggle: document.getElementById('componentPanelToggle'),
   componentPanel: document.getElementById('componentPanel'),
   componentPanelClose: document.getElementById('componentPanelClose'),
@@ -120,6 +134,15 @@ const els = {
   modelNoteAppGen: document.getElementById('modelNoteAppGen'),
   modelInputCodeExplain: document.getElementById('modelInputCodeExplain'),
   modelNoteCodeExplain: document.getElementById('modelNoteCodeExplain'),
+  projectCreateModal: document.getElementById('projectCreateModal'),
+  projectCreateForm: document.getElementById('projectCreateForm'),
+  projectCreateClose: document.getElementById('projectCreateClose'),
+  projectCreateCancel: document.getElementById('projectCreateCancel'),
+  projectCreateSubmit: document.getElementById('projectCreateSubmit'),
+  projectCreateName: document.getElementById('projectCreateName'),
+  projectCreateRepoUrl: document.getElementById('projectCreateRepoUrl'),
+  projectCreateBoards: document.getElementById('projectCreateBoards'),
+  projectCreateStatus: document.getElementById('projectCreateStatus'),
   btnRealtime: document.getElementById('btnRealtime'),
   desktopSettingsGroup: document.getElementById('desktopSettingsGroup'),
   desktopRuntimeInfo: document.getElementById('desktopRuntimeInfo'),
@@ -924,6 +947,17 @@ let publicCatalogProjects = [];
 let publicCatalogStatus = 'idle';
 let publicCatalogError = '';
 let publicCatalogLoadedAt = 0;
+let projectCreateBusy = false;
+let repoAssistantBusy = false;
+let repoAssistantPollTimer = null;
+let repoAssistantHealthBusy = false;
+const repoAssistantHistoryByProject = new Map();
+const repoAssistantHealthByProject = new Map();
+let jobMonitorOpen = false;
+let jobMonitorPollTimer = null;
+let jobMonitorBusy = false;
+let jobMonitorSnapshot = null;
+let jobMonitorError = '';
 
 view.registerComponent('OptionPicker', { render: OptionPicker });
 view.registerComponent('TextInput', { render: TextInput });
@@ -980,8 +1014,7 @@ els.btnDeleteBoard?.addEventListener('click', () => {
 });
 
 els.btnNewProject?.addEventListener('click', () => {
-  const nextIndex = projectIndex.length + 1;
-  createProject(`Project ${nextIndex}`);
+  setProjectCreateModalOpen(true);
 });
 
 els.btnRenameProject?.addEventListener('click', () => {
@@ -1027,6 +1060,9 @@ els.btnShareLink?.addEventListener('click', () => {
   void copyAppLink();
 });
 els.btnSearch?.addEventListener('click', () => setSearchPanelOpen(true));
+els.btnRepoAssistant?.addEventListener('click', () => setRepoAssistantOpen(true));
+els.btnJobMonitor?.addEventListener('click', () => setJobMonitorOpen(!jobMonitorOpen));
+els.jobMonitorClose?.addEventListener('click', () => setJobMonitorOpen(false));
 els.deleteBoardClose?.addEventListener('click', () => setDeleteBoardModalOpen(false));
 els.deleteBoardCancel?.addEventListener('click', () => setDeleteBoardModalOpen(false));
 els.deleteBoardConfirm?.addEventListener('click', () => {
@@ -1058,6 +1094,33 @@ els.searchOverlay?.addEventListener('click', (event) => {
   if (event.target.dataset.searchClose === 'true') {
     setSearchPanelOpen(false);
   }
+});
+els.repoOverlay?.addEventListener('click', (event) => {
+  if (!event.target || !(event.target instanceof HTMLElement)) return;
+  if (event.target.dataset.repoClose === 'true') {
+    setRepoAssistantOpen(false);
+  }
+});
+els.repoClose?.addEventListener('click', () => setRepoAssistantOpen(false));
+els.repoAskBtn?.addEventListener('click', () => {
+  void askRepositoryQuestion();
+});
+els.repoQuestionInput?.addEventListener('keydown', (event) => {
+  if (event.key !== 'Enter') return;
+  if (!event.metaKey && !event.ctrlKey) return;
+  event.preventDefault();
+  void askRepositoryQuestion();
+});
+els.projectCreateClose?.addEventListener('click', () => setProjectCreateModalOpen(false));
+els.projectCreateCancel?.addEventListener('click', () => setProjectCreateModalOpen(false));
+els.projectCreateModal?.addEventListener('click', (event) => {
+  if (event.target === els.projectCreateModal) {
+    setProjectCreateModalOpen(false);
+  }
+});
+els.projectCreateForm?.addEventListener('submit', (event) => {
+  event.preventDefault();
+  void submitProjectCreateForm();
 });
 els.downloadSearch?.addEventListener('input', (event) => {
   const target = event.target;
@@ -1216,6 +1279,14 @@ window.addEventListener('keydown', (event) => {
 });
 window.addEventListener('keydown', (event) => {
   if (event.key !== 'Escape') return;
+  setRepoAssistantOpen(false);
+});
+window.addEventListener('keydown', (event) => {
+  if (event.key !== 'Escape') return;
+  setJobMonitorOpen(false);
+});
+window.addEventListener('keydown', (event) => {
+  if (event.key !== 'Escape') return;
   setDeleteBoardModalOpen(false);
 });
 window.addEventListener('keydown', (event) => {
@@ -1225,6 +1296,10 @@ window.addEventListener('keydown', (event) => {
 window.addEventListener('keydown', (event) => {
   if (event.key !== 'Escape') return;
   setEmbedModalOpen(false);
+});
+window.addEventListener('keydown', (event) => {
+  if (event.key !== 'Escape') return;
+  setProjectCreateModalOpen(false);
 });
 window.addEventListener('keydown', (event) => {
   if (event.key !== 'Escape') return;
@@ -1401,7 +1476,7 @@ if (canvasShell) {
   const shouldIgnoreWheel = (target) => {
     if (!(target instanceof HTMLElement)) return false;
     return Boolean(target.closest(
-      '.input-bar, .component-panel, .component-panel-toggle, .hint-center, .status, .panel-expand, .modal, .app-panel, .download-modal, .download-overlay, .search-modal, .search-overlay'
+      '.input-bar, .component-panel, .component-panel-toggle, .hint-center, .status, .job-monitor, .panel-expand, .modal, .app-panel, .download-modal, .download-overlay, .search-modal, .search-overlay'
     ));
   };
   canvasShell.addEventListener('wheel', (event) => {
@@ -3122,6 +3197,84 @@ function closeModelMatrix() {
   els.modelModal.hidden = true;
 }
 
+function setProjectCreateStatus(message = '') {
+  if (!els.projectCreateStatus) return;
+  els.projectCreateStatus.textContent = String(message || '').trim();
+}
+
+function setProjectCreateBusyState(busy) {
+  projectCreateBusy = Boolean(busy);
+  if (els.projectCreateSubmit) {
+    els.projectCreateSubmit.disabled = projectCreateBusy;
+    els.projectCreateSubmit.textContent = projectCreateBusy ? 'Creating...' : 'Create Project';
+  }
+  if (els.projectCreateClose) els.projectCreateClose.disabled = projectCreateBusy;
+  if (els.projectCreateCancel) els.projectCreateCancel.disabled = projectCreateBusy;
+  if (els.projectCreateName) els.projectCreateName.disabled = projectCreateBusy;
+  if (els.projectCreateRepoUrl) els.projectCreateRepoUrl.disabled = projectCreateBusy;
+  if (els.projectCreateBoards) els.projectCreateBoards.disabled = projectCreateBusy;
+}
+
+function nextProjectDefaultName() {
+  const nextIndex = projectIndex.length + 1;
+  return `Project ${nextIndex}`;
+}
+
+function setProjectCreateModalOpen(open) {
+  if (!els.projectCreateModal) return;
+  const isOpen = Boolean(open);
+  els.projectCreateModal.hidden = !isOpen;
+  if (!isOpen) {
+    setProjectCreateBusyState(false);
+    setProjectCreateStatus('');
+    return;
+  }
+  setProjectCreateBusyState(false);
+  setProjectCreateStatus(IS_SERVER_MODE && !forceClientMode
+    ? ''
+    : 'Server mode is required for repository clone and guide generation.');
+  if (els.projectCreateName) {
+    els.projectCreateName.value = nextProjectDefaultName();
+  }
+  if (els.projectCreateRepoUrl) {
+    els.projectCreateRepoUrl.value = '';
+  }
+  if (els.projectCreateBoards) {
+    els.projectCreateBoards.checked = true;
+  }
+  window.setTimeout(() => {
+    els.projectCreateName?.focus();
+    els.projectCreateName?.select();
+  }, 0);
+}
+
+async function submitProjectCreateForm() {
+  if (projectCreateBusy) return;
+  const name = String(els.projectCreateName?.value || '').trim();
+  if (!name) {
+    setProjectCreateStatus('Project name is required.');
+    els.projectCreateName?.focus();
+    return;
+  }
+  const repositoryUrl = String(els.projectCreateRepoUrl?.value || '').trim();
+  const createBoards = Boolean(els.projectCreateBoards?.checked);
+  setProjectCreateBusyState(true);
+  setProjectCreateStatus(repositoryUrl ? 'Creating project and starting repository sync...' : 'Creating project...');
+  try {
+    const createdProjectId = await createProject(name, {
+      repositoryUrl,
+      createBoards
+    });
+    if (createdProjectId) {
+      setProjectCreateModalOpen(false);
+    } else {
+      setProjectCreateStatus('Project create failed.');
+    }
+  } finally {
+    setProjectCreateBusyState(false);
+  }
+}
+
 function getSelectedProvider() {
   const provider = els.providerSelect?.value || 'openai';
   return provider === 'gemini' ? 'gemini' : 'openai';
@@ -3569,6 +3722,7 @@ function refreshProjectList() {
   } else if (projectIndex.length) {
     els.projectSelect.value = projectIndex[0].id;
   }
+  updateRepoAssistantButton();
 }
 
 async function refreshProjectsFromServer() {
@@ -3773,6 +3927,14 @@ async function saveActiveGraph() {
   if (!payload?.id) return;
   const boardId = payload.id;
   const fallbackProjectId = activeProjectId || 'local-default';
+  const activeProjectBoards = getBoardsForProject(fallbackProjectId);
+  if (!activeBoardId || !activeProjectBoards.length) {
+    return;
+  }
+  if (boardId !== activeBoardId) {
+    // During project switches the canvas can briefly hold a stale graph id.
+    return;
+  }
   const scopedEntry = getBoardIndexEntry(boardId, fallbackProjectId);
   const ownerEntries = getBoardIndexEntriesById(boardId);
   if (!scopedEntry && ownerEntries.length) {
@@ -3819,36 +3981,53 @@ async function createLocalBoard(name, options = {}) {
   return entry;
 }
 
-async function createProject(name) {
+async function createProject(name, options = {}) {
+  const resolvedName = String(name || '').trim() || 'Untitled Project';
+  const repositoryUrl = String(options?.repositoryUrl || '').trim();
+  const createBoards = options?.createBoards !== false;
   if (await ensureServerMode()) {
     try {
+      const body = { name: resolvedName };
+      if (repositoryUrl) {
+        body.repositoryUrl = repositoryUrl;
+        body.createBoards = Boolean(createBoards);
+      }
       const response = await apiFetch('/api/projects', {
         method: 'POST',
-        body: { name: name || 'Untitled Project' }
+        body
       });
       const project = response?.project;
       if (!project?.id) throw new Error('Project create failed');
-      ensureProjectIndexEntry(project.id, project.name || name || 'Untitled Project');
+      updateProjectIndexEntry(project.id, mapProjectEntry(project));
       await activateProject(project.id, { skipSave: true, createBoardIfEmpty: false });
-      setStatus('Project created.');
-      return;
+      if (project.repository) {
+        setStatus('Project created. Repository sync started.', 2200);
+      } else {
+        setStatus('Project created.');
+      }
+      return project.id;
     } catch (err) {
       console.warn('Project create failed', err);
       if (!err?.forkedToLocal) {
         setStatus('Project create failed.');
-        return;
+        return null;
       }
     }
   }
   const id = generateProjectId();
   const entry = {
     id,
-    name: name || 'Untitled Project',
+    name: resolvedName,
     updatedAt: Date.now()
   };
   projectIndex.push(entry);
   await activateProject(id, { force: true, createBoardIfEmpty: false });
-  setStatus('Project created.');
+  if (repositoryUrl) {
+    setStatus('Project created locally. Repository linking requires server mode.', 2400);
+  } else {
+    setStatus('Project created.');
+  }
+  return id;
 }
 
 async function renameProject(projectId, name) {
@@ -4010,7 +4189,14 @@ async function activateProject(projectId, options = {}) {
 
   try {
     if (!options.skipSave) {
-      await saveActiveGraph();
+      try {
+        await saveActiveGraph();
+      } catch (err) {
+        if (!isTransientBoardSaveError(err)) {
+          throw err;
+        }
+        console.warn('Proceeding after transient board save lock during project switch', err);
+      }
       if (switchSeq !== projectSwitchSeq) return;
     }
 
@@ -4070,6 +4256,10 @@ async function activateProject(projectId, options = {}) {
         clearBoardViewForEmptyProject();
       }
       validateBoardIndexInvariants();
+      if (els.repoOverlay && !els.repoOverlay.hidden) {
+        renderRepoAssistantMeta();
+        renderRepoAssistantResults();
+      }
       return;
     }
 
@@ -4100,6 +4290,10 @@ async function activateProject(projectId, options = {}) {
       clearBoardViewForEmptyProject();
     }
     validateBoardIndexInvariants();
+    if (els.repoOverlay && !els.repoOverlay.hidden) {
+      renderRepoAssistantMeta();
+      renderRepoAssistantResults();
+    }
   } catch (err) {
     console.warn('Project activation failed', err);
     setStatus('Project load failed.', 1800);
@@ -4116,7 +4310,14 @@ async function activateBoard(boardId, options = {}) {
   isBoardSwitching = true;
   try {
     if (!options.skipSave) {
-      await saveActiveGraph();
+      try {
+        await saveActiveGraph();
+      } catch (err) {
+        if (!isTransientBoardSaveError(err)) {
+          throw err;
+        }
+        console.warn('Proceeding after transient board save lock during board switch', err);
+      }
     }
     activeProjectId = projectId;
     const scopedEntry = getBoardIndexEntry(boardId, projectId);
@@ -6537,16 +6738,53 @@ function graphPayloadKey(projectId, graphId) {
   return `${WORKSPACE_GRAPH_PREFIX}${scope}_${graphId}`;
 }
 
+function isTransientProjectMetaRenameError(err) {
+  const message = String(err?.message || '').toLowerCase();
+  if (!message) return false;
+  if (!message.includes('project.json')) return false;
+  if (!message.includes('rename')) return false;
+  return message.includes('eperm') || message.includes('eacces') || message.includes('operation not permitted') || message.includes('busy');
+}
+
+function isTransientBoardLockTimeoutError(err) {
+  const message = String(err?.message || '').toLowerCase();
+  const code = String(err?.code || '').toLowerCase();
+  if (message.includes('lock timeout for')) return true;
+  if (err?.status === 409 && code === 'conflict' && message.includes('lock')) return true;
+  return false;
+}
+
+function isTransientBoardSaveError(err) {
+  return isTransientProjectMetaRenameError(err) || isTransientBoardLockTimeoutError(err);
+}
+
+function waitFor(ms) {
+  const delay = Number.isFinite(ms) ? Math.max(0, Math.floor(ms)) : 0;
+  return new Promise((resolve) => window.setTimeout(resolve, delay));
+}
+
 async function saveGraphPayload(graphId, payload, projectIdOverride = null) {
   if (!graphId || !payload) return;
   const targetProjectId = projectIdOverride || activeProjectId || 'local-default';
   if (await ensureServerMode()) {
     try {
       if (!targetProjectId || targetProjectId === 'local-default') throw new Error('No active project.');
-      await apiFetch(`/api/projects/${encodeURIComponent(targetProjectId)}/boards/${encodeURIComponent(graphId)}`, {
-        method: 'PUT',
-        body: { board: payload }
-      });
+      const maxAttempts = 5;
+      for (let attempt = 0; attempt <= maxAttempts; attempt += 1) {
+        try {
+          await apiFetch(`/api/projects/${encodeURIComponent(targetProjectId)}/boards/${encodeURIComponent(graphId)}`, {
+            method: 'PUT',
+            body: { board: payload }
+          });
+          break;
+        } catch (err) {
+          if (err?.forkedToLocal) throw err;
+          if (!isTransientBoardSaveError(err) || attempt >= maxAttempts) {
+            throw err;
+          }
+          await waitFor(80 * (attempt + 1));
+        }
+      }
       return;
     } catch (err) {
       if (!err?.forkedToLocal) throw err;
@@ -7016,6 +7254,8 @@ function updateDeleteBoardButton() {
   els.btnDeleteBoard.setAttribute('aria-label', title);
   updateShareLinkButton();
   updateSearchButton();
+  updateRepoAssistantButton();
+  updateJobMonitorButton();
 }
 
 function updateShareLinkButton() {
@@ -7034,6 +7274,188 @@ function updateSearchButton() {
   els.btnSearch.disabled = !enabled;
   els.btnSearch.setAttribute('title', title);
   els.btnSearch.setAttribute('aria-label', title);
+}
+
+function updateRepoAssistantButton() {
+  if (!els.btnRepoAssistant) return;
+  const enabled = IS_SERVER_MODE && !forceClientMode && Boolean(activeProjectId);
+  const repository = getActiveRepositoryEntry();
+  const health = getRepoAssistantHealth(activeProjectId);
+  let title = 'Repository assistant';
+  if (!enabled) {
+    title = 'Repository assistant requires server mode';
+  } else if (!repository) {
+    title = 'Link a GitHub repository when creating this project';
+  } else if (repository.status === 'ready' && health && health.ready) {
+    title = 'Ask questions about linked repository';
+  } else if (repository.status === 'ready' && !health) {
+    title = 'Loading repository diagnostics...';
+  } else if (repository.status === 'error') {
+    title = 'Repository setup failed. Open assistant for details.';
+  } else {
+    title = 'Repository setup in progress';
+  }
+  els.btnRepoAssistant.disabled = !enabled || !repository;
+  els.btnRepoAssistant.setAttribute('title', title);
+  els.btnRepoAssistant.setAttribute('aria-label', title);
+}
+
+function formatJobMonitorTimestamp(value) {
+  const ts = Number(value || 0);
+  if (!ts || !Number.isFinite(ts)) return 'never';
+  const date = new Date(ts);
+  if (Number.isNaN(date.getTime())) return 'invalid';
+  return date.toLocaleTimeString();
+}
+
+function formatJobMonitorJobLabel(job) {
+  if (!job || typeof job !== 'object') return '-';
+  const parts = [];
+  const type = String(job.type || '').trim();
+  if (type) parts.push(type);
+  const projectId = String(job.projectId || '').trim();
+  if (projectId) parts.push(`project=${projectId}`);
+  const boardId = String(job.boardId || '').trim();
+  if (boardId) parts.push(`board=${boardId}`);
+  if (Object.prototype.hasOwnProperty.call(job, 'resync')) {
+    parts.push(`resync=${job.resync ? 'yes' : 'no'}`);
+  }
+  if (Object.prototype.hasOwnProperty.call(job, 'buildGuide')) {
+    parts.push(`guide=${job.buildGuide ? 'yes' : 'no'}`);
+  }
+  if (Object.prototype.hasOwnProperty.call(job, 'force')) {
+    parts.push(`force=${job.force ? 'yes' : 'no'}`);
+  }
+  const reason = String(job.reason || '').trim();
+  if (reason) {
+    parts.push(`reason=${reason}`);
+  }
+  if (Object.prototype.hasOwnProperty.call(job, 'startedAt') && Number(job.startedAt || 0) > 0) {
+    parts.push(`started=${formatJobMonitorTimestamp(job.startedAt)}`);
+  }
+  return parts.join(' | ') || '-';
+}
+
+function formatJobMonitorWorkerBlock(label, worker) {
+  const item = worker && typeof worker === 'object' ? worker : {};
+  const queueDepth = Number(item.queueDepth || 0);
+  const active = Boolean(item.workerActive);
+  const current = item.currentJob && typeof item.currentJob === 'object' ? item.currentJob : null;
+  const queued = Array.isArray(item.queuedJobs) ? item.queuedJobs : [];
+  const lastRun = item.lastRun && typeof item.lastRun === 'object' ? item.lastRun : {};
+  const lastStatus = String(lastRun.status || (active ? 'running' : 'idle'));
+  const lastTs = Number(lastRun.finishedAt || lastRun.startedAt || 0);
+  const lines = [
+    `${label}: ${active ? 'active' : 'idle'} | queue=${queueDepth} | last=${lastStatus} @ ${formatJobMonitorTimestamp(lastTs)}`
+  ];
+  if (current) {
+    lines.push(`current: ${formatJobMonitorJobLabel(current)}`);
+  } else if (queued.length) {
+    lines.push(`next: ${formatJobMonitorJobLabel(queued[0])}`);
+  } else {
+    lines.push('next: -');
+  }
+  const err = String(lastRun.error || '').trim();
+  if (err) {
+    lines.push(`error: ${err}`);
+  }
+  return lines.join('\n');
+}
+
+function renderJobMonitorPanel() {
+  if (!els.jobMonitor) return;
+  els.jobMonitor.hidden = !jobMonitorOpen;
+  if (!jobMonitorOpen) return;
+  const nowLabel = formatJobMonitorTimestamp(Date.now());
+  if (els.jobMonitorMeta) {
+    if (jobMonitorError) {
+      els.jobMonitorMeta.textContent = `Update failed at ${nowLabel} (auto-refresh 1.5s)`;
+    } else if (jobMonitorBusy) {
+      els.jobMonitorMeta.textContent = `Refreshing... (auto-refresh 1.5s)`;
+    } else {
+      els.jobMonitorMeta.textContent = `Updated ${nowLabel} (auto-refresh 1.5s)`;
+    }
+  }
+  if (els.jobMonitorBody) {
+    if (jobMonitorError) {
+      els.jobMonitorBody.textContent = `Failed to fetch /api/debug/jobs\n${jobMonitorError}`;
+      return;
+    }
+    const jobs = jobMonitorSnapshot && typeof jobMonitorSnapshot === 'object' ? jobMonitorSnapshot : {};
+    const sections = [
+      formatJobMonitorWorkerBlock('Repository Sync Worker', jobs.repository),
+      '',
+      formatJobMonitorWorkerBlock('Codex Index Worker', jobs.codexIndex),
+      '',
+      formatJobMonitorWorkerBlock('Search Worker', jobs.search)
+    ];
+    els.jobMonitorBody.textContent = sections.join('\n');
+  }
+}
+
+function stopJobMonitorPolling() {
+  if (jobMonitorPollTimer) {
+    window.clearInterval(jobMonitorPollTimer);
+    jobMonitorPollTimer = null;
+  }
+}
+
+async function refreshJobMonitorSnapshot() {
+  if (!jobMonitorOpen || jobMonitorBusy) return;
+  if (!IS_SERVER_MODE || forceClientMode) return;
+  jobMonitorBusy = true;
+  renderJobMonitorPanel();
+  try {
+    const payload = await apiFetch('/api/debug/jobs');
+    jobMonitorSnapshot = payload?.jobs && typeof payload.jobs === 'object' ? payload.jobs : {};
+    jobMonitorError = '';
+  } catch (err) {
+    jobMonitorError = String(err?.message || 'Job snapshot failed.').trim();
+  } finally {
+    jobMonitorBusy = false;
+    renderJobMonitorPanel();
+  }
+}
+
+function startJobMonitorPolling() {
+  stopJobMonitorPolling();
+  if (!jobMonitorOpen) return;
+  if (!IS_SERVER_MODE || forceClientMode) return;
+  jobMonitorPollTimer = window.setInterval(() => {
+    void refreshJobMonitorSnapshot();
+  }, 1500);
+}
+
+function setJobMonitorOpen(open) {
+  const enabled = IS_SERVER_MODE && !forceClientMode;
+  const nextOpen = enabled && Boolean(open);
+  jobMonitorOpen = nextOpen;
+  if (!nextOpen) {
+    stopJobMonitorPolling();
+  }
+  renderJobMonitorPanel();
+  updateJobMonitorButton();
+  if (!nextOpen) return;
+  void refreshJobMonitorSnapshot();
+  startJobMonitorPolling();
+}
+
+function updateJobMonitorButton() {
+  if (!els.btnJobMonitor) return;
+  const enabled = IS_SERVER_MODE && !forceClientMode;
+  if (!enabled && jobMonitorOpen) {
+    setJobMonitorOpen(false);
+    return;
+  }
+  els.btnJobMonitor.disabled = !enabled;
+  const title = !enabled
+    ? 'Live jobs monitor requires server mode'
+    : jobMonitorOpen
+    ? 'Hide live job monitor'
+    : 'Show live job monitor';
+  els.btnJobMonitor.setAttribute('title', title);
+  els.btnJobMonitor.setAttribute('aria-label', title);
+  els.btnJobMonitor.setAttribute('aria-pressed', jobMonitorOpen ? 'true' : 'false');
 }
 
 function formatShortDate(value) {
@@ -7173,11 +7595,44 @@ function normalizeProjectMeta(entry) {
   };
 }
 
+function normalizeRepositoryEntry(entry) {
+  if (!entry || typeof entry !== 'object') return null;
+  const statusRaw = String(entry.status || '').trim().toLowerCase();
+  const guideStatusRaw = String(entry.guideStatus || '').trim().toLowerCase();
+  const status = statusRaw === 'ready' || statusRaw === 'error' || statusRaw === 'cloning'
+    ? statusRaw
+    : 'pending';
+  const guideStatus = guideStatusRaw === 'queued' || guideStatusRaw === 'generating' || guideStatusRaw === 'ready' || guideStatusRaw === 'error'
+    ? guideStatusRaw
+    : 'idle';
+  const guideBoardIds = Array.isArray(entry.guideBoardIds)
+    ? entry.guideBoardIds.map((id) => String(id || '').trim()).filter(Boolean)
+    : [];
+  return {
+    provider: String(entry.provider || 'github'),
+    owner: String(entry.owner || '').trim(),
+    repo: String(entry.repo || '').trim(),
+    url: String(entry.url || '').trim(),
+    cloneUrl: String(entry.cloneUrl || '').trim(),
+    clonePath: String(entry.clonePath || '').trim(),
+    defaultBranch: String(entry.defaultBranch || '').trim(),
+    status,
+    guideStatus,
+    guideBoardIds,
+    createBoardsRequested: Boolean(entry.createBoardsRequested),
+    lastClonedAt: entry.lastClonedAt || null,
+    lastIndexedAt: entry.lastIndexedAt || null,
+    lastError: String(entry.lastError || '').trim(),
+    codexThreadId: String(entry.codexThreadId || '').trim()
+  };
+}
+
 function mapProjectEntry(entry) {
   const tags = Array.isArray(entry?.tags) ? entry.tags.filter(Boolean) : [];
   const remote = entry?.remote && typeof entry.remote === 'object'
     ? { ...entry.remote }
     : null;
+  const repository = normalizeRepositoryEntry(entry?.repository);
   return {
     id: String(entry?.id || ''),
     name: String(entry?.name || 'Untitled Project'),
@@ -7188,7 +7643,8 @@ function mapProjectEntry(entry) {
     version: String(entry?.version || ''),
     coverUrl: String(entry?.coverUrl || ''),
     tags,
-    remote
+    remote,
+    repository
   };
 }
 
@@ -7391,6 +7847,355 @@ function renderDownloadPanel(filter = '') {
   const frag = document.createDocumentFragment();
   projects.forEach((entry) => frag.appendChild(buildDownloadCard(entry)));
   els.downloadGrid.appendChild(frag);
+}
+
+function getProjectEntry(projectId = activeProjectId) {
+  const id = String(projectId || '').trim();
+  if (!id) return null;
+  return projectIndex.find((entry) => entry.id === id) || null;
+}
+
+function getActiveRepositoryEntry() {
+  const project = getProjectEntry(activeProjectId);
+  return project?.repository || null;
+}
+
+function ensureRepoAssistantHistory(projectId = activeProjectId) {
+  const id = String(projectId || '').trim();
+  if (!id) return [];
+  if (!repoAssistantHistoryByProject.has(id)) {
+    repoAssistantHistoryByProject.set(id, []);
+  }
+  return repoAssistantHistoryByProject.get(id);
+}
+
+function setRepoAssistantHealth(projectId, health) {
+  const id = String(projectId || '').trim();
+  if (!id) return;
+  if (!health || typeof health !== 'object') {
+    repoAssistantHealthByProject.delete(id);
+    return;
+  }
+  repoAssistantHealthByProject.set(id, health);
+}
+
+function getRepoAssistantHealth(projectId = activeProjectId) {
+  const id = String(projectId || '').trim();
+  if (!id) return null;
+  return repoAssistantHealthByProject.get(id) || null;
+}
+
+function formatRepoStatusText(repository, health = null) {
+  if (!repository) return 'No repository linked to this project.';
+  const target = repository.owner && repository.repo
+    ? `${repository.owner}/${repository.repo}`
+    : repository.url || 'repository';
+  const parts = [
+    `Repo: ${target}`,
+    `status: ${repository.status || 'pending'}`,
+    `guide: ${repository.guideStatus || 'idle'}`
+  ];
+  if (health && typeof health === 'object') {
+    parts.push(`diagnostic: ${health.ready ? 'ready' : 'degraded'}`);
+  }
+  if (repository.lastError) {
+    parts.push(`error: ${repository.lastError}`);
+  }
+  return parts.join(' | ');
+}
+
+function formatCodexTuningSummary(tuning) {
+  if (!tuning || typeof tuning !== 'object') return '';
+  const parts = [];
+  const model = String(tuning.model || '').trim();
+  if (model) parts.push(`model=${model}`);
+  parts.push(`sandbox=${String(tuning.sandboxMode || 'read-only')}`);
+  parts.push(`approval=${String(tuning.approvalPolicy || 'never')}`);
+  parts.push(`reasoning=${String(tuning.modelReasoningEffort || 'medium')}`);
+  parts.push(`web=${String(tuning.webSearchMode || 'disabled')}`);
+  parts.push(`network=${tuning.networkAccessEnabled ? 'on' : 'off'}`);
+  return parts.join(' | ');
+}
+
+function formatRepoDiagnosticsText(health) {
+  if (!health || typeof health !== 'object') {
+    return 'Diagnostics are not loaded yet.';
+  }
+  const codex = health.codex && typeof health.codex === 'object' ? health.codex : {};
+  const clone = health.clone && typeof health.clone === 'object' ? health.clone : {};
+  const worker = health.worker && typeof health.worker === 'object' ? health.worker : null;
+  const statusLine = [
+    `repo=${health.repositoryStatus || 'pending'}`,
+    `clone=${clone.exists ? 'ok' : 'missing'}`,
+    `git=${clone.gitRepo ? 'ok' : 'missing'}`,
+    `codex=${codex.ready ? 'ready' : 'blocked'}`,
+    `thread=${health.threadId ? 'tracked' : 'new'}`
+  ].join(' | ');
+  const tuningLine = formatCodexTuningSummary(codex.tuning);
+  const issueRows = Array.isArray(health.issues)
+    ? health.issues.map((entry) => String(entry || '').trim()).filter(Boolean)
+    : [];
+  const workerLine = worker
+    ? [
+      `worker=${worker.projectRunning ? 'running' : worker.projectQueued ? 'queued' : worker.workerActive ? 'busy' : 'idle'}`,
+      `queue=${Number(worker.queueDepth || 0)}`
+    ].join(' | ')
+    : '';
+  const lines = [statusLine];
+  if (tuningLine) lines.push(tuningLine);
+  if (workerLine) lines.push(workerLine);
+  if (!issueRows.length) {
+    return lines.join('\n');
+  }
+  const issuePreview = issueRows.slice(0, 2).join(' ; ');
+  lines.push(`issues: ${issuePreview}`);
+  return lines.join('\n');
+}
+
+function formatRepoScopeLabel(project, repository) {
+  if (!project) return 'Ask questions about the linked repository.';
+  if (!repository) return `${project.name} has no linked repository yet.`;
+  const repoName = repository.owner && repository.repo
+    ? `${repository.owner}/${repository.repo}`
+    : repository.url || 'repository';
+  return `${project.name} -> ${repoName}`;
+}
+
+function renderRepoAssistantResults() {
+  if (!els.repoResults) return;
+  const history = ensureRepoAssistantHistory(activeProjectId);
+  els.repoResults.innerHTML = '';
+  if (!history.length) {
+    const empty = document.createElement('div');
+    empty.className = 'repo-empty';
+    empty.textContent = 'Ask a repository question to start.';
+    els.repoResults.appendChild(empty);
+    return;
+  }
+  const frag = document.createDocumentFragment();
+  history.forEach((entry) => {
+    const block = document.createElement('div');
+    block.className = `repo-message ${entry.role === 'user' ? 'repo-message--user' : 'repo-message--assistant'}`;
+
+    const role = document.createElement('div');
+    role.className = 'repo-message-role';
+    role.textContent = entry.role === 'user' ? 'You' : 'Assistant';
+    block.appendChild(role);
+
+    const body = document.createElement('div');
+    body.className = 'repo-message-body';
+    body.textContent = String(entry.text || '');
+    block.appendChild(body);
+
+    if (entry.role === 'assistant' && Array.isArray(entry.citations) && entry.citations.length) {
+      const citeWrap = document.createElement('div');
+      citeWrap.className = 'repo-citations';
+      entry.citations.forEach((cite) => {
+        const row = document.createElement('div');
+        row.className = 'repo-citation';
+        const file = String(cite?.file || '').trim();
+        const line = Number(cite?.line || 0);
+        const snippet = String(cite?.snippet || '').trim();
+        row.textContent = `[${cite?.id || '?'}] ${file}${line ? `:${line}` : ''}${snippet ? ` -> ${snippet}` : ''}`;
+        citeWrap.appendChild(row);
+      });
+      block.appendChild(citeWrap);
+    }
+    frag.appendChild(block);
+  });
+  els.repoResults.appendChild(frag);
+  els.repoResults.scrollTop = els.repoResults.scrollHeight;
+}
+
+function renderRepoAssistantMeta() {
+  const project = getProjectEntry(activeProjectId);
+  const repository = project?.repository || null;
+  const health = getRepoAssistantHealth(activeProjectId);
+  if (els.repoScopeLabel) {
+    els.repoScopeLabel.textContent = formatRepoScopeLabel(project, repository);
+  }
+  if (els.repoStatus) {
+    els.repoStatus.textContent = formatRepoStatusText(repository, health);
+  }
+  if (els.repoDiagnostics) {
+    if (!repository) {
+      els.repoDiagnostics.textContent = '';
+    } else {
+      els.repoDiagnostics.textContent = formatRepoDiagnosticsText(health);
+    }
+  }
+  if (els.repoAskBtn) {
+    const ready = Boolean(repository && repository.status === 'ready' && health && health.ready);
+    els.repoAskBtn.disabled = repoAssistantBusy || !ready;
+    els.repoAskBtn.textContent = repoAssistantBusy ? 'Asking...' : 'Ask';
+  }
+  if (els.repoQuestionInput) {
+    const ready = Boolean(repository && repository.status === 'ready' && health && health.ready);
+    els.repoQuestionInput.disabled = repoAssistantBusy || !ready;
+  }
+}
+
+async function refreshProjectFromServer(projectId = activeProjectId) {
+  const id = String(projectId || '').trim();
+  if (!id) return null;
+  if (!IS_SERVER_MODE || forceClientMode) return getProjectEntry(id);
+  try {
+    const payload = await apiFetch(`/api/projects/${encodeURIComponent(id)}`);
+    const project = payload?.project;
+    if (project?.id) {
+      updateProjectIndexEntry(project.id, mapProjectEntry(project));
+      refreshProjectList();
+    }
+  } catch (err) {
+    // No-op: polling path.
+  }
+  return getProjectEntry(id);
+}
+
+async function refreshRepositoryHealth(projectId = activeProjectId) {
+  const id = String(projectId || '').trim();
+  if (!id) return null;
+  const project = getProjectEntry(id);
+  const repository = project?.repository || null;
+  if (!repository || !IS_SERVER_MODE || forceClientMode) {
+    setRepoAssistantHealth(id, null);
+    return null;
+  }
+  if (repoAssistantHealthBusy) {
+    return getRepoAssistantHealth(id);
+  }
+  repoAssistantHealthBusy = true;
+  try {
+    const payload = await apiFetch(`/api/projects/${encodeURIComponent(id)}/repository/health`);
+    const health = payload?.health && typeof payload.health === 'object' ? payload.health : null;
+    setRepoAssistantHealth(id, health);
+    if (payload?.repository) {
+      updateProjectIndexEntry(id, {
+        repository: normalizeRepositoryEntry(payload.repository),
+        updatedAt: Date.now()
+      });
+      refreshProjectList();
+    }
+    return health;
+  } catch (err) {
+    setRepoAssistantHealth(id, {
+      ready: false,
+      repositoryStatus: repository.status || 'pending',
+      guideStatus: repository.guideStatus || 'idle',
+      threadId: repository.codexThreadId || '',
+      clone: {
+        path: repository.clonePath || '',
+        exists: false,
+        gitRepo: false
+      },
+      codex: {
+        ready: false,
+        tuning: null
+      },
+      issues: [String(err?.message || 'Repository diagnostics request failed.').trim()]
+    });
+    return getRepoAssistantHealth(id);
+  } finally {
+    repoAssistantHealthBusy = false;
+  }
+}
+
+function stopRepoAssistantPolling() {
+  if (repoAssistantPollTimer) {
+    window.clearInterval(repoAssistantPollTimer);
+    repoAssistantPollTimer = null;
+  }
+}
+
+function startRepoAssistantPolling() {
+  stopRepoAssistantPolling();
+  if (!els.repoOverlay || els.repoOverlay.hidden) return;
+  if (!IS_SERVER_MODE || forceClientMode) return;
+  repoAssistantPollTimer = window.setInterval(() => {
+    void refreshProjectFromServer(activeProjectId)
+      .then(() => refreshRepositoryHealth(activeProjectId))
+      .then(() => {
+        renderRepoAssistantMeta();
+        updateRepoAssistantButton();
+      });
+  }, 2800);
+}
+
+function setRepoAssistantOpen(open) {
+  if (!els.repoOverlay) return;
+  const isOpen = Boolean(open);
+  els.repoOverlay.hidden = !isOpen;
+  if (!isOpen) {
+    stopRepoAssistantPolling();
+    return;
+  }
+  void refreshProjectFromServer(activeProjectId)
+    .then(() => refreshRepositoryHealth(activeProjectId))
+    .then(() => {
+      renderRepoAssistantMeta();
+      renderRepoAssistantResults();
+      updateRepoAssistantButton();
+      if (els.repoQuestionInput && !els.repoQuestionInput.disabled) {
+        els.repoQuestionInput.focus();
+      }
+      startRepoAssistantPolling();
+    });
+}
+
+async function askRepositoryQuestion() {
+  if (repoAssistantBusy) return;
+  const projectId = String(activeProjectId || '').trim();
+  if (!projectId) {
+    setStatus('Select a project first.', 1600);
+    return;
+  }
+  const question = String(els.repoQuestionInput?.value || '').trim();
+  if (!question) return;
+  const repository = getActiveRepositoryEntry();
+  const health = getRepoAssistantHealth(projectId);
+  if (!repository || repository.status !== 'ready' || !health || !health.ready) {
+    setStatus('Repository is not ready yet.', 2000);
+    return;
+  }
+  const history = ensureRepoAssistantHistory(projectId);
+  history.push({ role: 'user', text: question });
+  if (els.repoQuestionInput) els.repoQuestionInput.value = '';
+  renderRepoAssistantResults();
+
+  repoAssistantBusy = true;
+  renderRepoAssistantMeta();
+  try {
+    const response = await apiFetch(`/api/projects/${encodeURIComponent(projectId)}/repository/query`, {
+      method: 'POST',
+      body: { question }
+    });
+    const answer = String(response?.answer || '').trim() || 'No answer returned.';
+    const citations = Array.isArray(response?.citations) ? response.citations : [];
+    history.push({ role: 'assistant', text: answer, citations });
+    if (response?.repository) {
+      updateProjectIndexEntry(projectId, {
+        repository: normalizeRepositoryEntry(response.repository),
+        updatedAt: Date.now()
+      });
+      refreshProjectList();
+    } else {
+      await refreshProjectFromServer(projectId);
+    }
+    await refreshRepositoryHealth(projectId);
+    renderRepoAssistantResults();
+    updateRepoAssistantButton();
+  } catch (err) {
+    history.push({
+      role: 'assistant',
+      text: `Query failed: ${err?.message || 'unknown error'}`
+    });
+    await refreshRepositoryHealth(projectId);
+    renderRepoAssistantResults();
+    setStatus('Repository query failed.', 2200);
+  } finally {
+    repoAssistantBusy = false;
+    renderRepoAssistantMeta();
+  }
 }
 
 function setDownloadPanelOpen(open) {
@@ -7805,6 +8610,10 @@ async function pollServerProjects() {
         refreshBoardList();
       }
     }
+    if (els.repoOverlay && !els.repoOverlay.hidden) {
+      renderRepoAssistantMeta();
+      updateRepoAssistantButton();
+    }
   } catch (err) {
     // Silent retry on next tick.
   }
@@ -8160,6 +8969,7 @@ async function initApp() {
   updateSendButton();
   updateRecordButton();
   updateSearchButton();
+  updateRepoAssistantButton();
   if (els.providerSelect) {
     els.providerSelect.value = loadProvider();
   }

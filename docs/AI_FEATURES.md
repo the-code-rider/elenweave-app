@@ -2,6 +2,8 @@
 
 This document summarizes the AI-specific features implemented in the app layer (`app`).
 
+For Codex repository assistant internals and env/config tuning, see `docs/CODEX_INTEGRATION.md`.
+
 ## Models & Providers
 - Default models:
   - OpenAI: `gpt-5-mini`
@@ -66,32 +68,21 @@ This document summarizes the AI-specific features implemented in the app layer (
 - User and AI audio are saved back onto the canvas as `AudioPlayer` nodes.
 - Visual live indicator + speaking/listening states.
 
-## Codex SDK Integration Plan (Not Implemented)
-This is a **plan only**. No Codex SDK integration has been implemented yet.
+## Codex Repository Assistant
 
-### Goals
-- Run the Codex SDK server-side (Node) and expose an API to the app.
-- Use the existing `ew-actions/v1` JSON plan contract to apply results to the canvas.
-- Store Codex thread IDs for continuity across turns.
+Codex SDK is integrated server-side for repository Q&A flows.
 
-### Proposed Architecture
-- **Server module**: add `server/codex_client.js` (or `server/ai/codex.js`) to wrap `@openai/codex-sdk`.
-- **Thread storage**: persist `codexThreadId` in project or board metadata.
-- **API routes**:
-  - `POST /api/ai/codex/run` → runs a turn and returns `finalResponse`, `items`, and `threadId`.
-  - Optional `POST /api/ai/codex/stream` → streams events (NDJSON/SSE) for progress UI.
-- **Client flow**:
-  - Add provider option `codex`.
-  - Reuse `buildAiPrompt()` and send as Codex input.
-  - Require Codex to return `ew-actions/v1` JSON; parse/apply via existing `applyAiPlan()`.
+- Adapter module: `server/codex_client.js`
+- Thread continuity: `codexThreadId` is persisted in project repository metadata and reused across turns
+- Query endpoint: `POST /api/projects/:projectId/repository/query`
+- Diagnostics endpoint: `GET /api/projects/:projectId/repository/health`
 
-### Output Schema
-- Enforce `{ version: "ew-actions/v1", nodes: [], edges: [] }` via Codex `outputSchema`.
-- Reject or surface errors when output does not conform.
+Current behavior:
 
-### Auth & Security
-- Codex CLI runs in the server environment; use server env keys only.
-- Limit filesystem scope and permissions where the server runs Codex.
+- Questions are answered from the cloned repository checkout linked to each project.
+- The server requests structured Codex output (`answer` + `citations`) and stores/returns thread id updates.
+- If structured output is incomplete, server-side fallback search/citation extraction is used.
+- The app repository assistant panel shows diagnostics state and effective Codex tuning from the health endpoint.
 
 ## UI/UX Enhancements
 - Ctrl/Cmd + Enter sends AI input.

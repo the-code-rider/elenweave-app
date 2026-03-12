@@ -107,6 +107,27 @@
               </svg>
               <span class="sr-only">Search</span>
             </button>
+            <button class="btn ghost board-action-btn" id="btnRepoAssistant" type="button" aria-label="Repository assistant" title="Repository assistant">
+              <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M8 7.5h8"></path>
+                <path d="M8 12h6"></path>
+                <path d="M8 16.5h4"></path>
+                <path d="M5.5 4.5h13A1.5 1.5 0 0 1 20 6v12a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 18V6a1.5 1.5 0 0 1 1.5-1.5Z"></path>
+              </svg>
+              <span class="sr-only">Repository assistant</span>
+            </button>
+            <button class="btn ghost board-action-btn" id="btnJobMonitor" type="button" aria-label="Live job monitor" title="Live job monitor">
+              <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M4 18h16"></path>
+                <path d="M7 15v-3"></path>
+                <path d="M12 15V9"></path>
+                <path d="M17 15v-6"></path>
+                <circle cx="7" cy="8" r="1.2" fill="currentColor"></circle>
+                <circle cx="12" cy="6" r="1.2" fill="currentColor"></circle>
+                <circle cx="17" cy="5" r="1.2" fill="currentColor"></circle>
+              </svg>
+              <span class="sr-only">Live job monitor</span>
+            </button>
             <button class="btn ghost board-action-btn board-action-btn--danger" id="btnDeleteBoard" type="button" aria-label="Delete active board" title="Delete active board">
               <svg class="btn-icon btn-icon-delete" viewBox="0 0 24 24" aria-hidden="true">
                 <path d="M7 4a2 2 0 0 1 2-2h6a2 2 0 0 1 2 2v2h4a1 1 0 1 1 0 2h-1.069l-.867 12.142A2 2 0 0 1 17.069 22H6.93a2 2 0 0 1-1.995-1.858L4.07 8H3a1 1 0 0 1 0-2h4zm2 2h6V4H9zM6.074 8l.857 12H17.07l.857-12zM10 10a1 1 0 0 1 1 1v6a1 1 0 1 1-2 0v-6a1 1 0 0 1 1-1m4 0a1 1 0 0 1 1 1v6a1 1 0 1 1-2 0v-6a1 1 0 0 1 1-1" fill="currentColor"/>
@@ -277,6 +298,29 @@
             </div>
           </div>
 
+          <div class="repo-overlay" id="repoOverlay" hidden>
+            <div class="repo-backdrop" data-repo-close="true"></div>
+            <div class="repo-modal" role="dialog" aria-modal="true" aria-label="Repository assistant">
+              <div class="repo-header">
+                <div>
+                  <div class="repo-title">Repository Assistant</div>
+                  <div class="repo-sub" id="repoScopeLabel">Ask questions about the linked repository.</div>
+                </div>
+                <button class="btn ghost repo-close" id="repoClose" type="button" aria-label="Close repository assistant">Close</button>
+              </div>
+              <div class="repo-status" id="repoStatus" aria-live="polite"></div>
+              <div class="repo-diagnostics" id="repoDiagnostics" aria-live="polite"></div>
+              <div class="repo-query">
+                <label class="sr-only" for="repoQuestionInput">Repository question</label>
+                <textarea id="repoQuestionInput" placeholder="Ask about architecture, files, APIs, flows, or symbols..."></textarea>
+                <div class="repo-actions">
+                  <button class="btn accent" id="repoAskBtn" type="button">Ask</button>
+                </div>
+              </div>
+              <div class="repo-results" id="repoResults" aria-live="polite"></div>
+            </div>
+          </div>
+
           <button
             class="btn ghost component-panel-toggle"
             id="componentPanelToggle"
@@ -352,6 +396,14 @@
           </div>
 
           <div class="status" id="status">Ready.</div>
+          <aside class="job-monitor" id="jobMonitor" aria-label="Live job monitor" hidden>
+            <div class="job-monitor__header">
+              <div class="job-monitor__title">Live Jobs</div>
+              <button class="btn ghost job-monitor__close" id="jobMonitorClose" type="button" aria-label="Close live job monitor">Close</button>
+            </div>
+            <div class="job-monitor__meta" id="jobMonitorMeta">Waiting for data...</div>
+            <pre class="job-monitor__body" id="jobMonitorBody" aria-live="polite"></pre>
+          </aside>
         </div>
       </main>
     </div>
@@ -452,6 +504,37 @@
                     <button class="btn accent" id="apiKeySave" type="button">Save</button>
                 </div>
             </div>
+        </div>
+    </div>
+    <div class="modal-backdrop project-create-backdrop" id="projectCreateModal" role="dialog" aria-modal="true" aria-label="Create project" hidden>
+        <div class="modal project-create-modal">
+            <div class="modal-header">
+                <div>
+                    <div class="modal-title">New Project</div>
+                    <div class="modal-sub">Create a project, optionally link a GitHub repository, and bootstrap guide boards.</div>
+                </div>
+                <button class="btn ghost modal-close" id="projectCreateClose" type="button">Close</button>
+            </div>
+            <form class="modal-body project-create-body" id="projectCreateForm">
+                <div class="modal-field">
+                    <label for="projectCreateName">Project Name</label>
+                    <input id="projectCreateName" type="text" placeholder="Project name" autocomplete="off" />
+                </div>
+                <div class="modal-field">
+                    <label for="projectCreateRepoUrl">GitHub Repository (Optional)</label>
+                    <input id="projectCreateRepoUrl" type="url" placeholder="https://github.com/owner/repo" autocomplete="off" />
+                    <div class="field-note">Public GitHub repositories are supported for automated clone + analysis.</div>
+                </div>
+                <label class="project-create-toggle" for="projectCreateBoards">
+                    <input id="projectCreateBoards" type="checkbox" checked />
+                    <span>Create guide boards after repository clone</span>
+                </label>
+                <div class="project-create-status" id="projectCreateStatus" aria-live="polite"></div>
+                <div class="modal-actions">
+                    <button class="btn ghost" id="projectCreateCancel" type="button">Cancel</button>
+                    <button class="btn accent" id="projectCreateSubmit" type="submit">Create Project</button>
+                </div>
+            </form>
         </div>
     </div>
 

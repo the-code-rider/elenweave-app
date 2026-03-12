@@ -5,13 +5,17 @@ import { fileURLToPath } from 'node:url';
 import { randomBytes, createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import fs from 'node:fs/promises';
+import { execFile as execFileCb } from 'node:child_process';
+import { promisify } from 'node:util';
 import Database from 'better-sqlite3';
+import { getCodexRuntimeDiagnostics, runRepositoryCodexIndexTurn, runRepositoryCodexTurn } from './codex_client.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_DIR = path.resolve(__dirname, '..');
 const PAGES_DIR = APP_DIR;
 const DATA_ROOT = resolveDataRoot();
 const PROJECTS_DIR = path.join(DATA_ROOT, 'projects');
+const REPOS_DIR = path.join(DATA_ROOT, 'repos');
 const LOCKS_DIR = path.join(DATA_ROOT, 'locks');
 const INDEX_FILE = path.join(DATA_ROOT, 'index.json');
 const SEARCH_DB_PATH = path.join(DATA_ROOT, 'search.db');
@@ -32,6 +36,13 @@ const IS_SERVER_RUNTIME = RUNTIME_STORAGE_MODE === 'server';
 const MAX_BODY_BYTES = 12 * 1024 * 1024;
 const LOCK_TIMEOUT_MS = Number.parseInt(process.env.ELENWEAVE_LOCK_TIMEOUT_MS || '5000', 10);
 const LOCK_RETRY_MS = Number.parseInt(process.env.ELENWEAVE_LOCK_RETRY_MS || '50', 10);
+const LOCK_STALE_MS = (() => {
+  const raw = Number.parseInt(process.env.ELENWEAVE_LOCK_STALE_MS || '', 10);
+  if (Number.isFinite(raw) && raw > 0) return raw;
+  return Math.max(LOCK_TIMEOUT_MS * 6, 120000);
+})();
+const ATOMIC_WRITE_RENAME_RETRIES = Number.parseInt(process.env.ELENWEAVE_ATOMIC_WRITE_RENAME_RETRIES || '8', 10);
+const ATOMIC_WRITE_RENAME_RETRY_MS = Number.parseInt(process.env.ELENWEAVE_ATOMIC_WRITE_RENAME_RETRY_MS || '40', 10);
 const ID_PATTERN = /^[A-Za-z0-9_-]{8,64}$/;
 const NANOID_ALPHABET = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_';
 
@@ -107,16 +118,136 @@ const MAX_PUBLIC_ASSET_BYTES = 50 * 1024 * 1024;
 const SEARCH_QUEUE_DELAY_MS = 300;
 const SEARCH_RETRY_DELAY_MS = 5000;
 const SEARCH_MAX_LIMIT = 100;
+const REPO_QUEUE_DELAY_MS = 300;
+const REPO_INDEX_MAX_FILES = 2200;
+const REPO_QUERY_MAX_FILES = 1400;
+const REPO_MAX_FILE_BYTES = 128 * 1024;
+const REPO_MAX_MATCHES = 8;
+const REPO_TEXT_EXTENSIONS = new Set([
+  '.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs',
+  '.json', '.md', '.txt', '.html', '.css',
+  '.py', '.go', '.rs', '.java', '.kt',
+  '.rb', '.php', '.c', '.cpp', '.h', '.hpp',
+  '.sh', '.yml', '.yaml', '.toml', '.ini', '.env',
+  '.sql'
+]);
+const REPO_IGNORED_DIRS = new Set([
+  '.git',
+  'node_modules',
+  '.next',
+  '.nuxt',
+  '.cache',
+  'dist',
+  'build',
+  'out',
+  'coverage',
+  '.venv',
+  'venv',
+  '__pycache__',
+  '.idea',
+  '.vscode'
+]);
+const REPOSITORY_STATUS_VALUES = new Set(['pending', 'cloning', 'ready', 'error']);
+const GUIDE_STATUS_VALUES = new Set(['idle', 'queued', 'generating', 'ready', 'error']);
+const REPOSITORY_INDEX_STATUS_VALUES = new Set(['idle', 'queued', 'generating', 'ready', 'error']);
+const STOP_WORDS = new Set([
+  'the', 'a', 'an', 'to', 'for', 'from', 'with', 'without', 'in', 'on', 'at', 'of', 'is', 'are', 'be',
+  'as', 'by', 'or', 'and', 'not', 'it', 'this', 'that', 'these', 'those', 'how', 'what', 'where', 'when',
+  'which', 'why', 'who', 'does', 'do', 'did', 'can', 'could', 'should', 'would', 'about', 'into', 'over',
+  'under', 'if', 'else', 'than', 'then', 'there', 'their', 'its', 'your', 'our', 'my', 'we', 'you', 'they'
+]);
+const execFile = promisify(execFileCb);
+const DEBUG_JOBS = normalizeBooleanEnvFlag(process.env.ELENWEAVE_DEBUG_JOBS);
 
 let searchDb = null;
 let searchQueue = new Map();
 let searchWorkerTimer = null;
 let searchWorkerActive = false;
+let repoQueue = new Map();
+let repoWorkerTimer = null;
+let repoWorkerActive = false;
+let codexIndexQueue = new Map();
+let codexIndexWorkerTimer = null;
+let codexIndexWorkerActive = false;
+let searchWorkerCurrentJob = null;
+let repoWorkerCurrentJob = null;
+let codexIndexWorkerCurrentJob = null;
+let searchWorkerLastRun = {
+  startedAt: null,
+  finishedAt: null,
+  status: 'idle',
+  error: ''
+};
+let repoWorkerLastRun = {
+  startedAt: null,
+  finishedAt: null,
+  status: 'idle',
+  error: ''
+};
+let codexIndexWorkerLastRun = {
+  startedAt: null,
+  finishedAt: null,
+  status: 'idle',
+  error: ''
+};
 
 function resolveDataRoot() {
   const fromEnv = String(process.env.ELENWEAVE_DATA_DIR || '').trim();
   if (fromEnv) return path.resolve(fromEnv);
   return path.join(os.homedir(), '.elenweave');
+}
+
+function normalizeBooleanEnvFlag(value) {
+  const text = String(value || '').trim().toLowerCase();
+  return text === '1' || text === 'true' || text === 'yes' || text === 'on';
+}
+
+function logJobDebug(scope, event, details = {}) {
+  if (!DEBUG_JOBS) return;
+  const payload = details && typeof details === 'object' ? details : {};
+  console.log(`[job-debug] ${scope} ${event}`, payload);
+}
+
+function sanitizeWorkerJob(job) {
+  if (!job || typeof job !== 'object') return null;
+  const out = {};
+  if (job.type) out.type = String(job.type);
+  if (job.projectId) out.projectId = String(job.projectId);
+  if (job.boardId) out.boardId = String(job.boardId);
+  if (Object.prototype.hasOwnProperty.call(job, 'resync')) out.resync = Boolean(job.resync);
+  if (Object.prototype.hasOwnProperty.call(job, 'buildGuide')) out.buildGuide = Boolean(job.buildGuide);
+  if (Object.prototype.hasOwnProperty.call(job, 'force')) out.force = Boolean(job.force);
+  if (job.reason) out.reason = String(job.reason);
+  if (job.enqueuedAt) out.enqueuedAt = Number(job.enqueuedAt);
+  if (job.startedAt) out.startedAt = Number(job.startedAt);
+  return out;
+}
+
+function snapshotJobDebugState() {
+  return {
+    timestamp: nowTs(),
+    repository: {
+      workerActive: repoWorkerActive,
+      queueDepth: repoQueue.size,
+      currentJob: sanitizeWorkerJob(repoWorkerCurrentJob),
+      queuedJobs: Array.from(repoQueue.values()).slice(0, 50).map((entry) => sanitizeWorkerJob(entry)),
+      lastRun: { ...repoWorkerLastRun }
+    },
+    codexIndex: {
+      workerActive: codexIndexWorkerActive,
+      queueDepth: codexIndexQueue.size,
+      currentJob: sanitizeWorkerJob(codexIndexWorkerCurrentJob),
+      queuedJobs: Array.from(codexIndexQueue.values()).slice(0, 50).map((entry) => sanitizeWorkerJob(entry)),
+      lastRun: { ...codexIndexWorkerLastRun }
+    },
+    search: {
+      workerActive: searchWorkerActive,
+      queueDepth: searchQueue.size,
+      currentJob: sanitizeWorkerJob(searchWorkerCurrentJob),
+      queuedJobs: Array.from(searchQueue.values()).slice(0, 50).map((entry) => sanitizeWorkerJob(entry)),
+      lastRun: { ...searchWorkerLastRun }
+    }
+  };
 }
 
 function normalizeSeedPolicy(value) {
@@ -175,6 +306,121 @@ function sanitizeRemoteMeta(raw) {
     coverUrl: String(raw.coverUrl || '').trim(),
     tags: sanitizeTagList(raw.tags),
     supersedesProjectId: String(raw.supersedesProjectId || '').trim() || null
+  };
+}
+
+function reposDir() {
+  return REPOS_DIR;
+}
+
+function repoCloneDir(projectId) {
+  return path.join(reposDir(), String(projectId || '').trim());
+}
+
+function normalizeRepositoryStatus(value) {
+  const status = String(value || '').trim().toLowerCase();
+  return REPOSITORY_STATUS_VALUES.has(status) ? status : 'pending';
+}
+
+function normalizeGuideStatus(value) {
+  const status = String(value || '').trim().toLowerCase();
+  return GUIDE_STATUS_VALUES.has(status) ? status : 'idle';
+}
+
+function normalizeRepositoryIndexStatus(value) {
+  const status = String(value || '').trim().toLowerCase();
+  return REPOSITORY_INDEX_STATUS_VALUES.has(status) ? status : 'idle';
+}
+
+function normalizeGuideBoardIds(value) {
+  if (!Array.isArray(value)) return [];
+  return value.map((id) => String(id || '').trim()).filter((id) => isValidId(id));
+}
+
+function normalizeGithubRepositoryInput(input) {
+  const raw = String(input || '').trim();
+  if (!raw) return null;
+
+  const ssh = raw.match(/^git@github\.com:([^/\s]+)\/([^/\s]+?)(?:\.git)?$/i);
+  if (ssh) {
+    const owner = ssh[1];
+    const repo = ssh[2];
+    if (!/^[A-Za-z0-9_.-]+$/.test(owner) || !/^[A-Za-z0-9_.-]+$/.test(repo)) return null;
+    return {
+      provider: 'github',
+      owner,
+      repo,
+      url: `https://github.com/${owner}/${repo}`,
+      cloneUrl: `https://github.com/${owner}/${repo}.git`
+    };
+  }
+
+  let target = null;
+  try {
+    target = new URL(raw);
+  } catch {
+    return null;
+  }
+  const host = target.hostname.toLowerCase();
+  if (host !== 'github.com' && host !== 'www.github.com') return null;
+  if (target.protocol !== 'https:') return null;
+  const parts = target.pathname.replace(/^\/+|\/+$/g, '').split('/');
+  if (parts.length < 2) return null;
+  const owner = String(parts[0] || '').trim();
+  const repoRaw = String(parts[1] || '').trim();
+  const repo = repoRaw.replace(/\.git$/i, '');
+  if (!owner || !repo) return null;
+  if (!/^[A-Za-z0-9_.-]+$/.test(owner) || !/^[A-Za-z0-9_.-]+$/.test(repo)) return null;
+  return {
+    provider: 'github',
+    owner,
+    repo,
+    url: `https://github.com/${owner}/${repo}`,
+    cloneUrl: `https://github.com/${owner}/${repo}.git`
+  };
+}
+
+function sanitizeRepositoryMeta(raw, projectId = '') {
+  if (!raw || typeof raw !== 'object') return null;
+  const normalized = normalizeGithubRepositoryInput(raw.url || raw.cloneUrl || '');
+  if (!normalized) return null;
+  const safeProjectId = String(projectId || '').trim();
+  const clonePathRaw = String(raw.clonePath || '').trim();
+  const clonePath = clonePathRaw || (safeProjectId ? repoCloneDir(safeProjectId) : '');
+  const defaultBranch = String(raw.defaultBranch || '').trim();
+  const lastError = String(raw.lastError || raw.indexLastError || '').trim();
+  const indexStatus = normalizeRepositoryIndexStatus(raw.indexStatus || raw.guideStatus);
+  const guideStatus = normalizeGuideStatus(raw.guideStatus || raw.indexStatus);
+  const indexBoardIds = normalizeGuideBoardIds(raw.indexBoardIds || raw.guideBoardIds);
+  const guideBoardIds = normalizeGuideBoardIds(raw.guideBoardIds || raw.indexBoardIds);
+  const indexLastError = String(raw.indexLastError || raw.lastError || '').trim();
+  const indexLastStartedAt = raw.indexLastStartedAt ? Number(raw.indexLastStartedAt) : null;
+  const indexLastCompletedAt = raw.indexLastCompletedAt ? Number(raw.indexLastCompletedAt) : null;
+  const lastIndexedAt = raw.lastIndexedAt ? Number(raw.lastIndexedAt) : indexLastCompletedAt;
+  return {
+    provider: normalized.provider,
+    owner: normalized.owner,
+    repo: normalized.repo,
+    url: normalized.url,
+    cloneUrl: normalized.cloneUrl,
+    clonePath,
+    defaultBranch,
+    status: normalizeRepositoryStatus(raw.status),
+    guideStatus,
+    guideBoardIds,
+    indexStatus,
+    indexBoardIds,
+    indexDocPath: String(raw.indexDocPath || '').trim(),
+    indexDocVersion: String(raw.indexDocVersion || '').trim(),
+    indexLastStartedAt,
+    indexLastCompletedAt,
+    indexLastError,
+    createBoardsRequested: Boolean(raw.createBoardsRequested),
+    lastClonedAt: raw.lastClonedAt ? Number(raw.lastClonedAt) : null,
+    lastIndexedAt,
+    lastError: lastError || '',
+    codexThreadId: String(raw.codexThreadId || '').trim(),
+    codexIndexThreadId: String(raw.codexIndexThreadId || '').trim()
   };
 }
 
@@ -462,12 +708,13 @@ function enqueueIndexJob(job) {
   if (!projectId || !boardId) return;
   const key = `${projectId}::${boardId}`;
   if (job?.type === 'remove') {
-    searchQueue.set(key, { type: 'remove', projectId, boardId });
+    searchQueue.set(key, { type: 'remove', projectId, boardId, enqueuedAt: nowTs() });
   } else {
     const existing = searchQueue.get(key);
     if (existing?.type === 'remove') return;
-    searchQueue.set(key, { type: 'upsert', projectId, boardId });
+    searchQueue.set(key, { type: 'upsert', projectId, boardId, enqueuedAt: nowTs() });
   }
+  logJobDebug('search', 'enqueue', { type: job?.type === 'remove' ? 'remove' : 'upsert', projectId, boardId, queueDepth: searchQueue.size });
   scheduleSearchWorker(SEARCH_QUEUE_DELAY_MS);
 }
 
@@ -475,7 +722,8 @@ function enqueueRebuildJob() {
   if (!IS_SERVER_RUNTIME) return;
   const db = initSearchDb();
   if (!db) return;
-  searchQueue.set('__rebuild__', { type: 'rebuild' });
+  searchQueue.set('__rebuild__', { type: 'rebuild', enqueuedAt: nowTs() });
+  logJobDebug('search', 'enqueue', { type: 'rebuild', queueDepth: searchQueue.size });
   scheduleSearchWorker(SEARCH_QUEUE_DELAY_MS);
 }
 
@@ -491,6 +739,14 @@ async function runSearchWorker() {
     const [key, entry] = next.value;
     searchQueue.delete(key);
     job = entry;
+    searchWorkerCurrentJob = {
+      ...sanitizeWorkerJob(job),
+      startedAt: nowTs()
+    };
+    searchWorkerLastRun.startedAt = searchWorkerCurrentJob.startedAt;
+    searchWorkerLastRun.status = 'running';
+    searchWorkerLastRun.error = '';
+    logJobDebug('search', 'start', { job: searchWorkerCurrentJob, queueDepth: searchQueue.size });
     if (job.type === 'rebuild') {
       await rebuildSearchIndex();
     } else if (job.type === 'remove') {
@@ -498,8 +754,16 @@ async function runSearchWorker() {
     } else {
       await indexBoardById(job.projectId, job.boardId);
     }
+    searchWorkerLastRun.finishedAt = nowTs();
+    searchWorkerLastRun.status = 'completed';
+    searchWorkerLastRun.error = '';
+    logJobDebug('search', 'finish', { job: searchWorkerCurrentJob, queueDepth: searchQueue.size });
   } catch (err) {
     console.warn('Search index job failed', err);
+    searchWorkerLastRun.finishedAt = nowTs();
+    searchWorkerLastRun.status = 'failed';
+    searchWorkerLastRun.error = trimErrorMessage(err);
+    logJobDebug('search', 'fail', { job: searchWorkerCurrentJob, error: searchWorkerLastRun.error, queueDepth: searchQueue.size });
     if (job) {
       if (job.type === 'rebuild') {
         searchQueue.set('__rebuild__', job);
@@ -511,6 +775,7 @@ async function runSearchWorker() {
       return;
     }
   } finally {
+    searchWorkerCurrentJob = null;
     searchWorkerActive = false;
     if (searchQueue.size) scheduleSearchWorker(SEARCH_QUEUE_DELAY_MS);
   }
@@ -642,6 +907,63 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function isProcessAlive(pidValue) {
+  const pid = Number.parseInt(String(pidValue || ''), 10);
+  if (!Number.isFinite(pid) || pid <= 0) return null;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    if (err?.code === 'EPERM') return true;
+    if (err?.code === 'ESRCH') return false;
+    return null;
+  }
+}
+
+async function tryReapStaleLock(lockKey, file) {
+  let stats = null;
+  try {
+    stats = await fs.stat(file);
+  } catch (err) {
+    if (err?.code === 'ENOENT') return false;
+    throw err;
+  }
+
+  let lockMeta = null;
+  try {
+    const raw = await fs.readFile(file, 'utf8');
+    lockMeta = JSON.parse(raw.replace(/^\uFEFF/, ''));
+  } catch (err) {
+    if (err?.code === 'ENOENT') return false;
+    lockMeta = null;
+  }
+
+  const now = nowTs();
+  const statAgeMs = Number.isFinite(stats?.mtimeMs) ? Math.max(0, now - stats.mtimeMs) : 0;
+  const lockTs = Number(lockMeta?.ts);
+  const lockAgeMs = Number.isFinite(lockTs) && lockTs > 0 ? Math.max(0, now - lockTs) : statAgeMs;
+  const staleByAge = Math.max(statAgeMs, lockAgeMs) >= LOCK_STALE_MS;
+  const ownerPid = Number.parseInt(String(lockMeta?.pid || ''), 10);
+  const ownerAlive = isProcessAlive(ownerPid);
+  const staleByOwner = ownerAlive === false;
+  if (!staleByAge && !staleByOwner) return false;
+
+  try {
+    await fs.unlink(file);
+    logJobDebug('lock', 'reap-stale', {
+      lockKey,
+      staleByAge,
+      staleByOwner,
+      ageMs: Math.max(statAgeMs, lockAgeMs),
+      ownerPid: Number.isFinite(ownerPid) ? ownerPid : null
+    });
+    return true;
+  } catch (err) {
+    if (err?.code === 'ENOENT') return false;
+    return false;
+  }
+}
+
 async function withLock(lockKey, fn) {
   const file = lockFilePath(lockKey);
   const start = Date.now();
@@ -659,6 +981,16 @@ async function withLock(lockKey, fn) {
         await handle.close().catch(() => {});
       }
       if (err?.code !== 'EEXIST') throw err;
+      try {
+        const reaped = await tryReapStaleLock(lockKey, file);
+        if (reaped) continue;
+      } catch (reapErr) {
+        logJobDebug('lock', 'reap-error', {
+          lockKey,
+          code: String(reapErr?.code || ''),
+          message: String(reapErr?.message || '')
+        });
+      }
       if (Date.now() - start >= LOCK_TIMEOUT_MS) {
         const timeoutError = new Error(`Lock timeout for ${lockKey}`);
         timeoutError.code = 'LockTimeout';
@@ -697,7 +1029,8 @@ function sanitizeProjectList(projects) {
     version: String(entry?.version || ''),
     coverUrl: String(entry?.coverUrl || ''),
     tags: sanitizeTagList(entry?.tags),
-    remote: sanitizeRemoteMeta(entry?.remote)
+    remote: sanitizeRemoteMeta(entry?.remote),
+    repository: sanitizeRepositoryMeta(entry?.repository, String(entry?.id || ''))
   })).filter((entry) => isValidId(entry.id));
 }
 
@@ -778,6 +1111,14 @@ function projectAssetsPath(projectId) {
   return path.join(projectDir(projectId), 'assets.json');
 }
 
+function repositoryGuideDir(projectId) {
+  return path.join(projectDir(projectId), 'repository');
+}
+
+function repositoryGuideLatestPath(projectId) {
+  return path.join(repositoryGuideDir(projectId), 'guide.md');
+}
+
 function assetUrl(projectId, assetId) {
   return `/api/projects/${encodeURIComponent(projectId)}/assets/${encodeURIComponent(assetId)}`;
 }
@@ -790,12 +1131,49 @@ function assetPath(projectId, fileName) {
   return path.join(assetsDir(projectId), fileName);
 }
 
+function isRetryableAtomicRenameError(err) {
+  const code = String(err?.code || '').toUpperCase();
+  return code === 'EPERM' || code === 'EACCES' || code === 'EBUSY' || code === 'ENOTEMPTY';
+}
+
 async function writeJsonAtomic(filePath, payload) {
   const body = JSON.stringify(payload, null, 2);
   await fs.mkdir(path.dirname(filePath), { recursive: true });
   const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}`;
   await fs.writeFile(tmp, body, 'utf8');
-  await fs.rename(tmp, filePath);
+  const maxAttempts = Number.isFinite(ATOMIC_WRITE_RENAME_RETRIES)
+    ? Math.max(0, Math.floor(ATOMIC_WRITE_RENAME_RETRIES))
+    : 8;
+  const retryDelayMs = Number.isFinite(ATOMIC_WRITE_RENAME_RETRY_MS)
+    ? Math.max(5, Math.floor(ATOMIC_WRITE_RENAME_RETRY_MS))
+    : 40;
+  let lastError = null;
+  try {
+    for (let attempt = 0; attempt <= maxAttempts; attempt += 1) {
+      try {
+        await fs.rename(tmp, filePath);
+        return;
+      } catch (err) {
+        lastError = err;
+        if (!isRetryableAtomicRenameError(err) || attempt >= maxAttempts) {
+          throw err;
+        }
+        logJobDebug('atomic-write', 'rename-retry', {
+          filePath,
+          attempt: attempt + 1,
+          maxAttempts: maxAttempts + 1,
+          code: String(err?.code || ''),
+          message: String(err?.message || '')
+        });
+        await sleep(retryDelayMs * (attempt + 1));
+      }
+    }
+  } finally {
+    await fs.unlink(tmp).catch(() => {});
+  }
+  if (lastError) {
+    throw lastError;
+  }
 }
 
 async function readJson(filePath, fallbackValue) {
@@ -809,6 +1187,7 @@ async function readJson(filePath, fallbackValue) {
 
 async function ensureStore() {
   await fs.mkdir(PROJECTS_DIR, { recursive: true });
+  await fs.mkdir(REPOS_DIR, { recursive: true });
   await fs.mkdir(LOCKS_DIR, { recursive: true });
   try {
     await fs.access(INDEX_FILE);
@@ -844,6 +1223,7 @@ async function loadProjectMeta(projectId) {
     coverUrl: String(parsed.coverUrl || ''),
     tags: sanitizeTagList(parsed.tags),
     remote: sanitizeRemoteMeta(parsed.remote),
+    repository: sanitizeRepositoryMeta(parsed.repository, projectId),
     boards: sanitizeBoardList(parsed.boards)
   };
 }
@@ -861,6 +1241,7 @@ async function saveProjectMeta(projectId, meta) {
     coverUrl: String(meta?.coverUrl || ''),
     tags: sanitizeTagList(meta?.tags),
     remote: sanitizeRemoteMeta(meta?.remote),
+    repository: sanitizeRepositoryMeta(meta?.repository, projectId),
     boards: sanitizeBoardList(meta?.boards)
   };
   await writeJsonAtomic(projectMetaPath(projectId), payload);
@@ -1285,16 +1666,49 @@ async function touchProjectIndex(projectId, patch = {}) {
     if (Object.prototype.hasOwnProperty.call(patch, 'remote')) {
       existing.remote = sanitizeRemoteMeta(patch.remote);
     }
+    if (Object.prototype.hasOwnProperty.call(patch, 'repository')) {
+      existing.repository = sanitizeRepositoryMeta(patch.repository, projectId);
+    }
     await writeIndex(index);
   });
 }
 
-async function createProject(name) {
+async function createProject(name, options = {}) {
   return withLocks(['index'], async () => {
     const index = await readIndex();
     let id = nanoid(16);
     while (index.projects.some((entry) => entry.id === id)) {
       id = nanoid(16);
+    }
+
+    const repositoryUrl = String(options?.repositoryUrl || '').trim();
+    const createBoardsRequested = Boolean(options?.createBoards);
+    let repository = null;
+    if (repositoryUrl) {
+      const normalized = normalizeGithubRepositoryInput(repositoryUrl);
+      if (!normalized) {
+        throw new Error('Repository URL must be a valid public GitHub URL.');
+      }
+      repository = sanitizeRepositoryMeta({
+        ...normalized,
+        clonePath: repoCloneDir(id),
+        status: 'pending',
+        guideStatus: createBoardsRequested ? 'queued' : 'idle',
+        guideBoardIds: [],
+        indexStatus: createBoardsRequested ? 'queued' : 'idle',
+        indexBoardIds: [],
+        indexDocPath: '',
+        indexDocVersion: '',
+        indexLastStartedAt: null,
+        indexLastCompletedAt: null,
+        indexLastError: '',
+        createBoardsRequested,
+        lastClonedAt: null,
+        lastIndexedAt: null,
+        lastError: '',
+        codexThreadId: '',
+        codexIndexThreadId: ''
+      }, id);
     }
 
     const createdAt = nowTs();
@@ -1310,6 +1724,7 @@ async function createProject(name) {
       coverUrl: '',
       tags: [],
       remote: null,
+      repository,
       boards: []
     };
 
@@ -1329,7 +1744,8 @@ async function createProject(name) {
       version: projectMeta.version,
       coverUrl: projectMeta.coverUrl,
       tags: projectMeta.tags,
-      remote: projectMeta.remote
+      remote: projectMeta.remote,
+      repository: projectMeta.repository
     });
     await writeIndex(index);
     return projectMeta;
@@ -1364,6 +1780,8 @@ async function deleteProject(projectId) {
     await writeIndex(index);
 
     await fs.rm(projectDir(projectId), { recursive: true, force: true });
+    await fs.rm(repoCloneDir(projectId), { recursive: true, force: true });
+    repoQueue.delete(projectId);
     if (Array.isArray(meta.boards)) {
       meta.boards.forEach((board) => {
         if (!board?.id) return;
@@ -1372,6 +1790,1331 @@ async function deleteProject(projectId) {
     }
     return true;
   });
+}
+
+function trimErrorMessage(err) {
+  const text = String(err?.message || err || '').trim();
+  return text.slice(0, 1200);
+}
+
+async function runGitCommand(args, cwd = null, timeoutMs = 180000) {
+  const options = {
+    windowsHide: true,
+    maxBuffer: 16 * 1024 * 1024,
+    timeout: timeoutMs
+  };
+  if (cwd) options.cwd = cwd;
+  const result = await execFile('git', args, options);
+  return {
+    stdout: String(result?.stdout || '').trim(),
+    stderr: String(result?.stderr || '').trim()
+  };
+}
+
+async function cloneOrUpdateRepository(projectId, repository) {
+  const clonePath = repoCloneDir(projectId);
+  await fs.mkdir(reposDir(), { recursive: true });
+  const gitDir = path.join(clonePath, '.git');
+  const hasGit = await fileExists(gitDir);
+
+  if (!hasGit) {
+    await fs.rm(clonePath, { recursive: true, force: true });
+    await runGitCommand(['clone', '--depth', '1', repository.cloneUrl, clonePath], null, 240000);
+  } else {
+    try {
+      await runGitCommand(['pull', '--ff-only'], clonePath, 180000);
+    } catch {
+      await fs.rm(clonePath, { recursive: true, force: true });
+      await runGitCommand(['clone', '--depth', '1', repository.cloneUrl, clonePath], null, 240000);
+    }
+  }
+
+  const branchResult = await runGitCommand(['rev-parse', '--abbrev-ref', 'HEAD'], clonePath, 60000).catch(() => ({ stdout: '' }));
+  return {
+    clonePath,
+    defaultBranch: String(branchResult.stdout || '').trim() || ''
+  };
+}
+
+function isTextFileCandidate(filePath) {
+  const ext = path.extname(filePath).toLowerCase();
+  if (ext && REPO_TEXT_EXTENSIONS.has(ext)) return true;
+  if (!ext) return true;
+  return false;
+}
+
+async function collectRepositoryFiles(rootPath, options = {}) {
+  const maxFiles = Number.isFinite(options.maxFiles) ? Math.max(1, options.maxFiles) : REPO_INDEX_MAX_FILES;
+  const files = [];
+  const stack = [''];
+
+  while (stack.length && files.length < maxFiles) {
+    const relDir = stack.pop();
+    const absDir = relDir ? path.join(rootPath, relDir) : rootPath;
+    let entries = [];
+    try {
+      entries = await fs.readdir(absDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (files.length >= maxFiles) break;
+      if (!entry || !entry.name) continue;
+      if (entry.name.startsWith('.') && entry.name !== '.env') {
+        if (entry.isDirectory()) continue;
+      }
+      const relPath = relDir ? path.join(relDir, entry.name) : entry.name;
+      if (entry.isDirectory()) {
+        if (REPO_IGNORED_DIRS.has(entry.name)) continue;
+        stack.push(relPath);
+        continue;
+      }
+      if (entry.isSymbolicLink()) continue;
+      if (!isTextFileCandidate(relPath)) continue;
+      files.push(relPath.replace(/\\/g, '/'));
+    }
+  }
+  return files;
+}
+
+function isProbablyTextBuffer(buffer) {
+  if (!buffer || !buffer.length) return true;
+  const sample = buffer.subarray(0, Math.min(buffer.length, 4096));
+  let suspicious = 0;
+  for (let i = 0; i < sample.length; i += 1) {
+    const code = sample[i];
+    if (code === 0) return false;
+    if (code < 7 || (code > 14 && code < 32)) suspicious += 1;
+  }
+  return suspicious <= Math.max(8, Math.floor(sample.length * 0.1));
+}
+
+async function readRepositoryFileSample(rootPath, relPath, maxBytes = REPO_MAX_FILE_BYTES) {
+  const absPath = path.join(rootPath, relPath);
+  const stat = await fs.stat(absPath).catch(() => null);
+  if (!stat || !stat.isFile()) return '';
+  const bytes = Number.isFinite(maxBytes) ? Math.max(512, maxBytes) : REPO_MAX_FILE_BYTES;
+  const buffer = await fs.readFile(absPath).catch(() => null);
+  if (!buffer || !buffer.length) return '';
+  const sliced = buffer.subarray(0, bytes);
+  if (!isProbablyTextBuffer(sliced)) return '';
+  return sliced.toString('utf8');
+}
+
+function tokenizeRepositoryQuestion(question) {
+  const tokens = String(question || '')
+    .toLowerCase()
+    .split(/[^a-z0-9_]+/g)
+    .map((token) => token.trim())
+    .filter(Boolean)
+    .filter((token) => token.length >= 2)
+    .filter((token) => !STOP_WORDS.has(token));
+  return Array.from(new Set(tokens)).slice(0, 18);
+}
+
+function countTokenOccurrences(text, token) {
+  if (!text || !token) return 0;
+  let idx = 0;
+  let count = 0;
+  while (idx < text.length) {
+    const pos = text.indexOf(token, idx);
+    if (pos === -1) break;
+    count += 1;
+    idx = pos + token.length;
+    if (count > 30) break;
+  }
+  return count;
+}
+
+function findSnippetForTokens(text, tokens) {
+  const lines = String(text || '').split(/\r?\n/g);
+  let best = null;
+  lines.forEach((lineText, index) => {
+    const lower = lineText.toLowerCase();
+    let score = 0;
+    for (const token of tokens) {
+      if (lower.includes(token)) score += 1;
+    }
+    if (!score) return;
+    if (!best || score > best.score) {
+      best = {
+        score,
+        line: index + 1,
+        snippet: lineText.trim()
+      };
+    }
+  });
+  if (!best) return { line: 1, snippet: lines[0] ? String(lines[0]).trim() : '' };
+  return {
+    line: best.line,
+    snippet: String(best.snippet || '').slice(0, 280)
+  };
+}
+
+async function searchRepositoryForQuestion(rootPath, question) {
+  const tokens = tokenizeRepositoryQuestion(question);
+  const files = await collectRepositoryFiles(rootPath, { maxFiles: REPO_QUERY_MAX_FILES });
+  const matches = [];
+  for (const relPath of files) {
+    const text = await readRepositoryFileSample(rootPath, relPath, REPO_MAX_FILE_BYTES);
+    if (!text) continue;
+    const lowerText = text.toLowerCase();
+    const lowerPath = relPath.toLowerCase();
+    let score = 0;
+    for (const token of tokens) {
+      const textHits = countTokenOccurrences(lowerText, token);
+      score += textHits;
+      if (lowerPath.includes(token)) {
+        score += 2;
+      }
+    }
+    if (score <= 0) continue;
+    const snippet = findSnippetForTokens(text, tokens);
+    matches.push({
+      file: relPath,
+      line: Number(snippet.line || 1),
+      snippet: String(snippet.snippet || '').trim(),
+      score
+    });
+  }
+  return matches
+    .sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      return a.file.localeCompare(b.file);
+    })
+    .slice(0, REPO_MAX_MATCHES)
+    .map((entry, index) => ({
+      id: index + 1,
+      file: entry.file,
+      line: entry.line,
+      snippet: entry.snippet
+    }));
+}
+
+function buildRepositoryFallbackAnswer(question, matches) {
+  if (!matches.length) {
+    return [
+      `I could not find matching files for "${question}".`,
+      'Try using specific symbol names, route paths, or file names.'
+    ].join(' ');
+  }
+  const lines = matches.map((entry) => {
+    const suffix = entry.snippet ? ` -> ${entry.snippet}` : '';
+    return `[${entry.id}] ${entry.file}:${entry.line}${suffix}`;
+  });
+  return [
+    `I found the most relevant repository locations for "${question}":`,
+    ...lines
+  ].join('\n');
+}
+
+function buildGuideBoardPayload(name, sections = []) {
+  const nodes = [];
+  const edges = [];
+  const nodeOrder = [];
+  const columnWidth = 430;
+  const rowHeight = 300;
+  sections.forEach((section, index) => {
+    const id = nanoid(12);
+    const column = index % 2;
+    const row = Math.floor(index / 2);
+    nodes.push({
+      id,
+      type: 'html',
+      component: 'MarkdownBlock',
+      x: 80 + (column * columnWidth),
+      y: 80 + (row * rowHeight),
+      w: 380,
+      h: 250,
+      props: { title: String(section?.title || 'Section') },
+      data: { markdown: String(section?.markdown || '') }
+    });
+    nodeOrder.push(id);
+    if (index > 0) {
+      edges.push({
+        id: nanoid(12),
+        from: nodeOrder[index - 1],
+        to: id
+      });
+    }
+  });
+  return {
+    name,
+    meta: null,
+    nodeOrder,
+    nodes,
+    edges,
+    notifications: []
+  };
+}
+
+function formatTopMapEntries(map, limit = 10) {
+  return Array.from(map.entries())
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, limit)
+    .map(([key, count]) => `- \`${key}\`: ${count}`);
+}
+
+async function analyzeRepository(rootPath) {
+  const files = await collectRepositoryFiles(rootPath, { maxFiles: REPO_INDEX_MAX_FILES });
+  const extCounts = new Map();
+  const dirCounts = new Map();
+  files.forEach((file) => {
+    const ext = path.extname(file).toLowerCase() || '(none)';
+    extCounts.set(ext, (extCounts.get(ext) || 0) + 1);
+    const rootDir = file.includes('/') ? file.split('/')[0] : '(root)';
+    dirCounts.set(rootDir, (dirCounts.get(rootDir) || 0) + 1);
+  });
+
+  let packageJson = null;
+  if (files.includes('package.json')) {
+    const raw = await readRepositoryFileSample(rootPath, 'package.json', 96 * 1024);
+    try {
+      packageJson = raw ? JSON.parse(raw) : null;
+    } catch {
+      packageJson = null;
+    }
+  }
+
+  const routeHints = [];
+  if (files.includes('server/index.js')) {
+    const serverCode = await readRepositoryFileSample(rootPath, 'server/index.js', 120 * 1024);
+    const matches = Array.from(serverCode.matchAll(/\/api\/[A-Za-z0-9_:/-]+/g)).map((m) => m[0]);
+    const uniq = Array.from(new Set(matches)).slice(0, 18);
+    routeHints.push(...uniq);
+  }
+
+  const readme = files.find((file) => file.toLowerCase() === 'readme.md') || '';
+  const scripts = packageJson?.scripts && typeof packageJson.scripts === 'object'
+    ? Object.entries(packageJson.scripts).slice(0, 12).map(([key, value]) => `- \`${key}\`: \`${String(value)}\``)
+    : [];
+
+  return {
+    fileCount: files.length,
+    files,
+    extCounts,
+    dirCounts,
+    readme,
+    scripts,
+    routeHints
+  };
+}
+
+function buildGuideBoardsFromAnalysis(analysis, repository) {
+  const topDirs = formatTopMapEntries(analysis.dirCounts, 12);
+  const topExt = formatTopMapEntries(analysis.extCounts, 12);
+  const keyFiles = analysis.files.slice(0, 24).map((file) => `- \`${file}\``);
+  const routeLines = (analysis.routeHints || []).map((route) => `- \`${route}\``);
+  const scripts = analysis.scripts.length ? analysis.scripts : ['- No package scripts detected.'];
+  const repoLabel = `${repository.owner}/${repository.repo}`;
+
+  const architectureSections = [
+    {
+      title: 'Repository Summary',
+      markdown: [
+        `# ${repoLabel}`,
+        '',
+        `- Source: ${repository.url}`,
+        `- Files indexed: ${analysis.fileCount}`,
+        repository.defaultBranch ? `- Default branch: \`${repository.defaultBranch}\`` : '- Default branch: unknown'
+      ].join('\n')
+    },
+    {
+      title: 'Top Directories',
+      markdown: topDirs.length
+        ? ['# Directory Distribution', '', ...topDirs].join('\n')
+        : '# Directory Distribution\n\nNo files discovered.'
+    },
+    {
+      title: 'File Type Profile',
+      markdown: topExt.length
+        ? ['# Extension Distribution', '', ...topExt].join('\n')
+        : '# Extension Distribution\n\nNo file types discovered.'
+    }
+  ];
+
+  const codebaseSections = [
+    {
+      title: 'Key Files',
+      markdown: keyFiles.length
+        ? ['# Sample Files', '', ...keyFiles].join('\n')
+        : '# Sample Files\n\nNo files discovered.'
+    },
+    {
+      title: 'Root Entry Points',
+      markdown: [
+        '# Candidate Entrypoints',
+        '',
+        `- README: ${analysis.readme ? `\`${analysis.readme}\`` : 'not found'}`,
+        `- package.json: ${analysis.files.includes('package.json') ? 'present' : 'not found'}`,
+        `- server/index.js: ${analysis.files.includes('server/index.js') ? 'present' : 'not found'}`,
+        `- app/app.js: ${analysis.files.includes('app/app.js') ? 'present' : 'not found'}`
+      ].join('\n')
+    },
+    {
+      title: 'How To Navigate',
+      markdown: [
+        '# Navigation Strategy',
+        '',
+        '- Start from README or package scripts.',
+        '- Trace runtime entrypoints.',
+        '- Follow API routes and board storage code.',
+        '- Use Repository Assistant for targeted questions.'
+      ].join('\n')
+    }
+  ];
+
+  const runtimeSections = [
+    {
+      title: 'Scripts',
+      markdown: ['# Build / Run Scripts', '', ...scripts].join('\n')
+    },
+    {
+      title: 'API Surface',
+      markdown: routeLines.length
+        ? ['# Route Hints', '', ...routeLines].join('\n')
+        : '# Route Hints\n\nNo `/api/*` patterns detected in sampled files.'
+    },
+    {
+      title: 'Data Flow Notes',
+      markdown: [
+        '# Runtime/Data Flow',
+        '',
+        '- Validate where data root is resolved.',
+        '- Track project -> board -> node persistence.',
+        '- Confirm search/indexing jobs and queue behavior.',
+        '- Review client/server runtime mode switch logic.'
+      ].join('\n')
+    }
+  ];
+
+  const developerSections = [
+    {
+      title: 'Developer Onboarding',
+      markdown: [
+        '# First Steps',
+        '',
+        '- Install dependencies.',
+        '- Run the local server.',
+        '- Open the app and verify project + board flows.',
+        '- Use repo assistant for code navigation questions.'
+      ].join('\n')
+    },
+    {
+      title: 'Verification Checklist',
+      markdown: [
+        '# Manual Checks',
+        '',
+        '- Create/rename/delete project and boards.',
+        '- Confirm board persistence reload.',
+        '- Verify API routes touched by current feature.',
+        '- Validate search and AI paths still work.'
+      ].join('\n')
+    },
+    {
+      title: 'Assistant Usage',
+      markdown: [
+        '# Repository Assistant',
+        '',
+        '- Open the Repo Assistant from the board action row.',
+        '- Ask targeted questions (symbols/routes/files).',
+        '- Answers include citations with file + line references.'
+      ].join('\n')
+    }
+  ];
+
+  return [
+    { name: 'Architecture Overview', payload: buildGuideBoardPayload('Architecture Overview', architectureSections) },
+    { name: 'Codebase Map', payload: buildGuideBoardPayload('Codebase Map', codebaseSections) },
+    { name: 'Runtime & Data Flow', payload: buildGuideBoardPayload('Runtime & Data Flow', runtimeSections) },
+    { name: 'Developer Guide', payload: buildGuideBoardPayload('Developer Guide', developerSections) }
+  ];
+}
+
+function formatGuideCitationRow(citation) {
+  const file = String(citation?.file || '').trim();
+  if (!file) return '';
+  const line = Number(citation?.line || 0);
+  const lineLabel = Number.isFinite(line) && line > 0 ? `:${line}` : '';
+  const snippet = String(citation?.snippet || '').trim();
+  if (!snippet) return `- \`${file}${lineLabel}\``;
+  return `- \`${file}${lineLabel}\` - ${snippet}`;
+}
+
+function formatGuideCitationLines(citations, limit = 8) {
+  if (!Array.isArray(citations) || !citations.length) return ['- No citations provided.'];
+  const rows = [];
+  for (const citation of citations.slice(0, limit)) {
+    const line = formatGuideCitationRow(citation);
+    if (!line) continue;
+    rows.push(line);
+  }
+  return rows.length ? rows : ['- No citations provided.'];
+}
+
+function formatGuideBulletRows(items, fallback = '- None.', limit = 12) {
+  if (!Array.isArray(items) || !items.length) return [fallback];
+  const rows = [];
+  for (const item of items.slice(0, limit)) {
+    const text = String(item || '').trim();
+    if (!text) continue;
+    rows.push(`- ${text}`);
+  }
+  return rows.length ? rows : [fallback];
+}
+
+function buildGuideMarkdownDocument(guide, repository) {
+  const repoLabel = repository?.owner && repository?.repo
+    ? `${repository.owner}/${repository.repo}`
+    : String(repository?.url || 'Repository');
+  const lines = [
+    `# Repository Deep Dive: ${repoLabel}`,
+    '',
+    `- Source: ${repository?.url || 'unknown'}`,
+    `- Generated: ${new Date(nowTs()).toISOString()}`,
+    '',
+    '## Overview',
+    '',
+    String(guide?.overview || '').trim() || 'No overview provided.',
+    '',
+    '## Architecture',
+    ''
+  ];
+  const architecture = Array.isArray(guide?.architecture) ? guide.architecture : [];
+  if (!architecture.length) {
+    lines.push('- No architecture sections produced.');
+    lines.push('');
+  }
+  architecture.slice(0, 18).forEach((entry, index) => {
+    lines.push(`### ${index + 1}. ${String(entry?.component || 'Component').trim() || 'Component'}`);
+    lines.push('');
+    lines.push(String(entry?.responsibility || '').trim() || 'No responsibility text provided.');
+    lines.push('');
+    lines.push('Key files:');
+    lines.push(...formatGuideBulletRows((entry?.keyFiles || []).map((item) => `\`${item}\``), '- None listed.', 16));
+    lines.push('');
+    lines.push('Citations:');
+    lines.push(...formatGuideCitationLines(entry?.citations, 10));
+    lines.push('');
+  });
+
+  lines.push('## Data Flow');
+  lines.push('');
+  const dataFlows = Array.isArray(guide?.dataFlows) ? guide.dataFlows : [];
+  if (!dataFlows.length) {
+    lines.push('- No data flow sections produced.');
+    lines.push('');
+  }
+  dataFlows.slice(0, 16).forEach((entry, index) => {
+    lines.push(`### ${index + 1}. ${String(entry?.name || 'Flow').trim() || 'Flow'}`);
+    lines.push('');
+    lines.push(`Trigger: ${String(entry?.trigger || '').trim() || 'not specified'}`);
+    lines.push('');
+    lines.push('Steps:');
+    lines.push(...formatGuideBulletRows(entry?.steps, '- None listed.', 14));
+    lines.push('');
+    lines.push('Storage touches:');
+    lines.push(...formatGuideBulletRows(entry?.storageTouches, '- None listed.', 10));
+    lines.push('');
+    lines.push('Citations:');
+    lines.push(...formatGuideCitationLines(entry?.citations, 10));
+    lines.push('');
+  });
+
+  lines.push('## Storage');
+  lines.push('');
+  const storage = Array.isArray(guide?.storage) ? guide.storage : [];
+  if (!storage.length) {
+    lines.push('- No storage sections produced.');
+    lines.push('');
+  }
+  storage.slice(0, 14).forEach((entry, index) => {
+    lines.push(`### ${index + 1}. ${String(entry?.system || 'Storage').trim() || 'Storage'}`);
+    lines.push('');
+    lines.push(String(entry?.purpose || '').trim() || 'No purpose text provided.');
+    lines.push('');
+    lines.push(`Location: ${String(entry?.location || '').trim() || 'not specified'}`);
+    lines.push('');
+    lines.push('Access patterns:');
+    lines.push(...formatGuideBulletRows(entry?.accessPatterns, '- None listed.', 10));
+    lines.push('');
+    lines.push('Citations:');
+    lines.push(...formatGuideCitationLines(entry?.citations, 10));
+    lines.push('');
+  });
+
+  lines.push('## Runtime');
+  lines.push('');
+  lines.push(String(guide?.runtime?.startup || '').trim() || 'No startup narrative provided.');
+  lines.push('');
+  lines.push('Configuration:');
+  lines.push(...formatGuideBulletRows(guide?.runtime?.configuration, '- None listed.', 20));
+  lines.push('');
+  lines.push('Background jobs:');
+  lines.push(...formatGuideBulletRows(guide?.runtime?.backgroundJobs, '- None listed.', 20));
+  lines.push('');
+  lines.push('Runtime citations:');
+  lines.push(...formatGuideCitationLines(guide?.runtime?.citations, 10));
+  lines.push('');
+
+  lines.push('## APIs');
+  lines.push('');
+  const apis = Array.isArray(guide?.apis) ? guide.apis : [];
+  if (!apis.length) {
+    lines.push('- No API sections produced.');
+    lines.push('');
+  }
+  apis.slice(0, 20).forEach((entry, index) => {
+    lines.push(`### ${index + 1}. ${String(entry?.surface || 'API surface').trim() || 'API surface'}`);
+    lines.push('');
+    lines.push(String(entry?.contract || '').trim() || 'No contract details provided.');
+    lines.push('');
+    const notes = String(entry?.notes || '').trim();
+    if (notes) {
+      lines.push(`Notes: ${notes}`);
+      lines.push('');
+    }
+    lines.push('Citations:');
+    lines.push(...formatGuideCitationLines(entry?.citations, 10));
+    lines.push('');
+  });
+
+  lines.push('## Risks');
+  lines.push('');
+  const risks = Array.isArray(guide?.risks) ? guide.risks : [];
+  if (!risks.length) {
+    lines.push('- No risks documented.');
+    lines.push('');
+  }
+  risks.slice(0, 14).forEach((entry, index) => {
+    lines.push(`### ${index + 1}. ${String(entry?.risk || 'Risk').trim() || 'Risk'}`);
+    lines.push('');
+    lines.push(`Impact: ${String(entry?.impact || '').trim() || 'not specified'}`);
+    lines.push('');
+    lines.push(`Mitigation: ${String(entry?.mitigation || '').trim() || 'not specified'}`);
+    lines.push('');
+    lines.push('Citations:');
+    lines.push(...formatGuideCitationLines(entry?.citations, 10));
+    lines.push('');
+  });
+
+  lines.push('## Next Actions');
+  lines.push('');
+  lines.push(...formatGuideBulletRows(guide?.nextActions, '- No next actions suggested.', 20));
+  lines.push('');
+
+  lines.push('## Global Citations');
+  lines.push('');
+  lines.push(...formatGuideCitationLines(guide?.citations, 30));
+  lines.push('');
+  return lines.join('\n');
+}
+
+function buildGuideBoardsFromCodexGuide(guide, repository) {
+  const repoLabel = repository?.owner && repository?.repo
+    ? `${repository.owner}/${repository.repo}`
+    : String(repository?.url || 'Repository');
+  const architectureRows = (Array.isArray(guide?.architecture) ? guide.architecture : []).slice(0, 10).map((entry) => [
+    `## ${String(entry?.component || 'Component').trim() || 'Component'}`,
+    '',
+    String(entry?.responsibility || '').trim() || 'No responsibility provided.',
+    '',
+    'Key files:',
+    ...formatGuideBulletRows((entry?.keyFiles || []).map((row) => `\`${row}\``), '- None listed.', 10),
+    '',
+    'Citations:',
+    ...formatGuideCitationLines(entry?.citations, 6)
+  ].join('\n'));
+  const dataFlowRows = (Array.isArray(guide?.dataFlows) ? guide.dataFlows : []).slice(0, 10).map((entry) => [
+    `## ${String(entry?.name || 'Flow').trim() || 'Flow'}`,
+    '',
+    `Trigger: ${String(entry?.trigger || '').trim() || 'not specified'}`,
+    '',
+    'Steps:',
+    ...formatGuideBulletRows(entry?.steps, '- None listed.', 10),
+    '',
+    'Storage touches:',
+    ...formatGuideBulletRows(entry?.storageTouches, '- None listed.', 8),
+    '',
+    'Citations:',
+    ...formatGuideCitationLines(entry?.citations, 6)
+  ].join('\n'));
+  const storageRows = (Array.isArray(guide?.storage) ? guide.storage : []).slice(0, 10).map((entry) => [
+    `## ${String(entry?.system || 'Storage').trim() || 'Storage'}`,
+    '',
+    String(entry?.purpose || '').trim() || 'No purpose provided.',
+    '',
+    `Location: ${String(entry?.location || '').trim() || 'not specified'}`,
+    '',
+    'Access patterns:',
+    ...formatGuideBulletRows(entry?.accessPatterns, '- None listed.', 10),
+    '',
+    'Citations:',
+    ...formatGuideCitationLines(entry?.citations, 6)
+  ].join('\n'));
+  const apiRows = (Array.isArray(guide?.apis) ? guide.apis : []).slice(0, 12).map((entry) => [
+    `## ${String(entry?.surface || 'API surface').trim() || 'API surface'}`,
+    '',
+    String(entry?.contract || '').trim() || 'No contract details provided.',
+    '',
+    String(entry?.notes || '').trim() ? `Notes: ${String(entry.notes || '').trim()}` : '',
+    '',
+    'Citations:',
+    ...formatGuideCitationLines(entry?.citations, 6)
+  ].filter(Boolean).join('\n'));
+  const riskRows = (Array.isArray(guide?.risks) ? guide.risks : []).slice(0, 10).map((entry) => [
+    `## ${String(entry?.risk || 'Risk').trim() || 'Risk'}`,
+    '',
+    `Impact: ${String(entry?.impact || '').trim() || 'not specified'}`,
+    '',
+    `Mitigation: ${String(entry?.mitigation || '').trim() || 'not specified'}`,
+    '',
+    'Citations:',
+    ...formatGuideCitationLines(entry?.citations, 6)
+  ].join('\n'));
+
+  const architectureSections = [
+    {
+      title: 'Repository Summary',
+      markdown: [
+        `# ${repoLabel}`,
+        '',
+        `- Source: ${repository?.url || 'unknown'}`,
+        '',
+        String(guide?.overview || '').trim() || 'No overview provided.'
+      ].join('\n')
+    },
+    ...architectureRows.map((markdown, idx) => ({ title: `Architecture ${idx + 1}`, markdown }))
+  ];
+
+  const flowStorageSections = [
+    {
+      title: 'Runtime Story',
+      markdown: [
+        '# Runtime Startup',
+        '',
+        String(guide?.runtime?.startup || '').trim() || 'No startup narrative provided.',
+        '',
+        'Configuration:',
+        ...formatGuideBulletRows(guide?.runtime?.configuration, '- None listed.', 14),
+        '',
+        'Background jobs:',
+        ...formatGuideBulletRows(guide?.runtime?.backgroundJobs, '- None listed.', 14),
+        '',
+        'Citations:',
+        ...formatGuideCitationLines(guide?.runtime?.citations, 8)
+      ].join('\n')
+    },
+    ...dataFlowRows.map((markdown, idx) => ({ title: `Data Flow ${idx + 1}`, markdown })),
+    ...storageRows.map((markdown, idx) => ({ title: `Storage ${idx + 1}`, markdown }))
+  ];
+
+  const apiSections = [
+    {
+      title: 'API Surfaces',
+      markdown: apiRows.length
+        ? ['# API Contracts', '', ...apiRows].join('\n\n')
+        : '# API Contracts\n\nNo API surfaces documented.'
+    },
+    {
+      title: 'Global Citations',
+      markdown: ['# Core Evidence', '', ...formatGuideCitationLines(guide?.citations, 20)].join('\n')
+    }
+  ];
+
+  const riskSections = [
+    {
+      title: 'Operational Risks',
+      markdown: riskRows.length
+        ? ['# Risks', '', ...riskRows].join('\n\n')
+        : '# Risks\n\nNo risks documented.'
+    },
+    {
+      title: 'Next Actions',
+      markdown: ['# Recommended Actions', '', ...formatGuideBulletRows(guide?.nextActions, '- No next actions suggested.', 16)].join('\n')
+    }
+  ];
+
+  return [
+    { name: 'Architecture Overview', payload: buildGuideBoardPayload('Architecture Overview', architectureSections) },
+    { name: 'Runtime & Data Flow', payload: buildGuideBoardPayload('Runtime & Data Flow', flowStorageSections) },
+    { name: 'API & Contracts', payload: buildGuideBoardPayload('API & Contracts', apiSections) },
+    { name: 'Risks & Next Actions', payload: buildGuideBoardPayload('Risks & Next Actions', riskSections) }
+  ];
+}
+
+async function writeRepositoryGuideArtifacts(projectId, markdown) {
+  const dir = repositoryGuideDir(projectId);
+  await fs.mkdir(dir, { recursive: true });
+  const version = `guide-${nowTs()}.md`;
+  const versionPath = path.join(dir, version);
+  const latestPath = repositoryGuideLatestPath(projectId);
+  await fs.writeFile(versionPath, String(markdown || ''), 'utf8');
+  await fs.writeFile(latestPath, String(markdown || ''), 'utf8');
+  return { version, versionPath, latestPath };
+}
+
+async function upsertGuideBoards(projectId, boardSpecs) {
+  const meta = await loadProjectMeta(projectId);
+  if (!meta) return [];
+  const nameMap = new Map();
+  (meta.boards || []).forEach((board) => {
+    nameMap.set(String(board.name || '').toLowerCase(), board.id);
+  });
+  const boardIds = [];
+  for (const spec of boardSpecs) {
+    const boardName = String(spec?.name || '').trim();
+    if (!boardName) continue;
+    const existingId = nameMap.get(boardName.toLowerCase()) || '';
+    if (existingId) {
+      await saveBoardForProject(projectId, existingId, {
+        ...spec.payload,
+        id: existingId,
+        name: boardName
+      });
+      boardIds.push(existingId);
+      continue;
+    }
+    const created = await createBoard(projectId, boardName, spec.payload);
+    if (created?.id) {
+      boardIds.push(created.id);
+      nameMap.set(boardName.toLowerCase(), created.id);
+    }
+  }
+  return boardIds;
+}
+
+async function patchProjectRepository(projectId, updater) {
+  return withLocks([`project-${projectId}`], async () => {
+    const meta = await loadProjectMeta(projectId);
+    if (!meta) return null;
+    const currentRepo = sanitizeRepositoryMeta(meta.repository, projectId);
+    if (!currentRepo) return null;
+    const nextRaw = typeof updater === 'function'
+      ? updater({ ...currentRepo }, meta)
+      : { ...currentRepo, ...(updater || {}) };
+    const nextRepo = sanitizeRepositoryMeta(nextRaw, projectId);
+    if (!nextRepo) return null;
+    meta.repository = nextRepo;
+    meta.updatedAt = nowTs();
+    await saveProjectMeta(projectId, meta);
+    await touchProjectIndex(projectId, {
+      updatedAt: meta.updatedAt,
+      repository: nextRepo
+    });
+    return nextRepo;
+  });
+}
+
+async function processRepositoryJob(job) {
+  const projectId = String(job?.projectId || '').trim();
+  if (!isValidId(projectId)) {
+    return { ok: false, skipped: true, error: 'Invalid project id.' };
+  }
+  const meta = await loadProjectMeta(projectId);
+  if (!meta?.repository) {
+    return { ok: false, skipped: true, error: 'Project has no linked repository.' };
+  }
+  let repository = sanitizeRepositoryMeta(meta.repository, projectId);
+  if (!repository) {
+    return { ok: false, skipped: true, error: 'Invalid repository metadata.' };
+  }
+
+  const shouldSync = Boolean(job?.resync || repository.status === 'pending' || repository.status === 'cloning');
+  const shouldQueueIndex = Boolean(
+    job?.buildGuide
+    || job?.index
+    || repository.createBoardsRequested
+    || repository.indexStatus === 'queued'
+    || repository.indexStatus === 'generating'
+    || repository.guideStatus === 'queued'
+    || repository.guideStatus === 'generating'
+  );
+  if (!shouldSync) {
+    if (shouldQueueIndex) {
+      enqueueCodexIndexJob({
+        projectId,
+        force: Boolean(job?.buildGuide || job?.index),
+        reason: job?.reason || 'sync-skip'
+      });
+      return { ok: true, skipped: false, error: '' };
+    }
+    return { ok: false, skipped: true, error: 'No sync work required.' };
+  }
+
+  try {
+    repository = await patchProjectRepository(projectId, (current) => ({
+      ...current,
+      clonePath: repoCloneDir(projectId),
+      status: 'cloning',
+      lastError: ''
+    })) || repository;
+
+    const syncResult = await cloneOrUpdateRepository(projectId, repository);
+    repository = await patchProjectRepository(projectId, (current) => ({
+      ...current,
+      clonePath: syncResult.clonePath,
+      defaultBranch: syncResult.defaultBranch || current.defaultBranch || '',
+      status: 'ready',
+      lastClonedAt: nowTs(),
+      lastError: ''
+    })) || repository;
+
+    if (shouldQueueIndex) {
+      repository = await patchProjectRepository(projectId, (current) => ({
+        ...current,
+        indexStatus: 'queued',
+        guideStatus: 'queued',
+        indexLastError: '',
+        lastError: ''
+      })) || repository;
+      enqueueCodexIndexJob({
+        projectId,
+        force: Boolean(job?.buildGuide || job?.index),
+        reason: job?.reason || 'sync-complete'
+      });
+    }
+    return { ok: true, skipped: false, error: '' };
+  } catch (err) {
+    const message = trimErrorMessage(err);
+    await patchProjectRepository(projectId, (current) => ({
+      ...current,
+      status: 'error',
+      indexStatus: shouldQueueIndex ? 'error' : current.indexStatus,
+      guideStatus: shouldQueueIndex ? 'error' : current.guideStatus,
+      indexLastError: shouldQueueIndex ? (message || current.indexLastError || 'Repository sync failed.') : current.indexLastError,
+      lastError: message || current.lastError || 'Repository job failed.'
+    })).catch(() => {});
+    console.warn('Repository job failed', { projectId, error: message });
+    return { ok: false, skipped: false, error: message };
+  }
+}
+
+function scheduleRepositoryWorker(delay = REPO_QUEUE_DELAY_MS) {
+  if (repoWorkerTimer || repoWorkerActive) return;
+  repoWorkerTimer = setTimeout(() => {
+    repoWorkerTimer = null;
+    void runRepositoryWorker();
+  }, delay);
+}
+
+function enqueueRepositoryJob(job = {}) {
+  const projectId = String(job?.projectId || '').trim();
+  if (!isValidId(projectId)) return;
+  const existing = repoQueue.get(projectId) || { projectId, resync: false, buildGuide: false, enqueuedAt: nowTs(), reason: '' };
+  const merged = {
+    projectId,
+    resync: existing.resync || Boolean(job?.resync),
+    buildGuide: existing.buildGuide || Boolean(job?.buildGuide),
+    reason: String(job?.reason || existing.reason || '').trim(),
+    enqueuedAt: existing.enqueuedAt || nowTs()
+  };
+  repoQueue.set(projectId, merged);
+  logJobDebug('repository', 'enqueue', { job: sanitizeWorkerJob(merged), queueDepth: repoQueue.size });
+  scheduleRepositoryWorker(REPO_QUEUE_DELAY_MS);
+}
+
+async function runRepositoryWorker() {
+  if (repoWorkerActive) return;
+  repoWorkerActive = true;
+  let runResult = null;
+  try {
+    const next = repoQueue.entries().next();
+    if (next.done) return;
+    const [key, job] = next.value;
+    repoQueue.delete(key);
+    repoWorkerCurrentJob = {
+      ...sanitizeWorkerJob(job),
+      startedAt: nowTs()
+    };
+    repoWorkerLastRun.startedAt = repoWorkerCurrentJob.startedAt;
+    repoWorkerLastRun.status = 'running';
+    repoWorkerLastRun.error = '';
+    logJobDebug('repository', 'start', { job: repoWorkerCurrentJob, queueDepth: repoQueue.size });
+    runResult = await processRepositoryJob(job);
+    repoWorkerLastRun.finishedAt = nowTs();
+    if (runResult?.ok === false && !runResult?.skipped) {
+      repoWorkerLastRun.status = 'failed';
+      repoWorkerLastRun.error = String(runResult?.error || 'Repository job failed.');
+      logJobDebug('repository', 'fail', { job: repoWorkerCurrentJob, error: repoWorkerLastRun.error, queueDepth: repoQueue.size });
+    } else if (runResult?.skipped) {
+      repoWorkerLastRun.status = 'skipped';
+      repoWorkerLastRun.error = String(runResult?.error || '');
+      logJobDebug('repository', 'skip', { job: repoWorkerCurrentJob, reason: repoWorkerLastRun.error, queueDepth: repoQueue.size });
+    } else {
+      repoWorkerLastRun.status = 'completed';
+      repoWorkerLastRun.error = '';
+      logJobDebug('repository', 'finish', { job: repoWorkerCurrentJob, queueDepth: repoQueue.size });
+    }
+  } finally {
+    repoWorkerCurrentJob = null;
+    repoWorkerActive = false;
+    if (repoQueue.size) {
+      scheduleRepositoryWorker(REPO_QUEUE_DELAY_MS);
+    }
+  }
+}
+
+async function processCodexIndexJob(job) {
+  const projectId = String(job?.projectId || '').trim();
+  if (!isValidId(projectId)) {
+    return { ok: false, skipped: true, error: 'Invalid project id.' };
+  }
+  const meta = await loadProjectMeta(projectId);
+  if (!meta?.repository) {
+    return { ok: false, skipped: true, error: 'Project has no linked repository.' };
+  }
+  let repository = sanitizeRepositoryMeta(meta.repository, projectId);
+  if (!repository) {
+    return { ok: false, skipped: true, error: 'Invalid repository metadata.' };
+  }
+  const shouldIndex = Boolean(
+    job?.force
+    || repository.indexStatus === 'queued'
+    || repository.indexStatus === 'generating'
+    || repository.guideStatus === 'queued'
+    || repository.guideStatus === 'generating'
+  );
+  if (!shouldIndex) {
+    return { ok: false, skipped: true, error: 'No Codex indexing work required.' };
+  }
+  if (repository.status !== 'ready') {
+    if (repository.status === 'pending' || repository.status === 'cloning') {
+      enqueueRepositoryJob({ projectId, resync: true, reason: 'index-waits-for-sync' });
+    }
+    return { ok: false, skipped: true, error: `Repository status is "${repository.status || 'pending'}".` };
+  }
+  const clonePath = repository.clonePath || repoCloneDir(projectId);
+  const hasClonePath = await fileExists(clonePath);
+  const hasGitDir = hasClonePath ? await fileExists(path.join(clonePath, '.git')) : false;
+  if (!hasClonePath || !hasGitDir) {
+    enqueueRepositoryJob({ projectId, resync: true, reason: 'index-missing-clone' });
+    return { ok: false, skipped: true, error: 'Repository clone is not ready on disk.' };
+  }
+
+  const apiKey = await resolveAiProviderKey('openai');
+  if (!apiKey) {
+    return { ok: false, skipped: false, error: 'Codex SDK requires OPENAI API key in server environment.' };
+  }
+  const model = firstNonEmptyString(
+    process.env.ELENWEAVE_CODEX_MODEL,
+    process.env.ELENWEAVE_OPENAI_MODEL,
+    process.env.ELENWEAVE_OPENAI_DEFAULT_MODEL,
+    await resolveAiProviderDefaultModel('openai')
+  );
+
+  try {
+    repository = await patchProjectRepository(projectId, (current) => ({
+      ...current,
+      indexStatus: 'generating',
+      guideStatus: 'generating',
+      indexLastStartedAt: nowTs(),
+      indexLastError: '',
+      lastError: ''
+    })) || repository;
+    const codex = await runRepositoryCodexIndexTurn({
+      apiKey,
+      model,
+      workingDirectory: clonePath,
+      threadId: repository.codexIndexThreadId || '',
+      projectName: meta?.name || 'Untitled Project',
+      repositoryUrl: repository.url || ''
+    });
+    const guide = codex?.guide && typeof codex.guide === 'object'
+      ? codex.guide
+      : { overview: 'No Codex guide output was produced.' };
+    const markdown = buildGuideMarkdownDocument(guide, repository);
+    const artifacts = await writeRepositoryGuideArtifacts(projectId, markdown);
+    const boardSpecs = buildGuideBoardsFromCodexGuide(guide, repository);
+    const boardIds = await upsertGuideBoards(projectId, boardSpecs);
+    const codexIndexThreadId = String(codex?.threadId || repository.codexIndexThreadId || '').trim() || nanoid(24);
+    await patchProjectRepository(projectId, (current) => ({
+      ...current,
+      guideStatus: 'ready',
+      guideBoardIds: boardIds,
+      indexStatus: 'ready',
+      indexBoardIds: boardIds,
+      indexDocPath: artifacts.latestPath,
+      indexDocVersion: artifacts.version,
+      indexLastCompletedAt: nowTs(),
+      lastIndexedAt: nowTs(),
+      indexLastError: '',
+      lastError: '',
+      codexIndexThreadId
+    }));
+    return { ok: true, skipped: false, error: '' };
+  } catch (err) {
+    const message = trimErrorMessage(err);
+    await patchProjectRepository(projectId, (current) => ({
+      ...current,
+      guideStatus: 'error',
+      indexStatus: 'error',
+      indexLastError: message || current.indexLastError || 'Codex indexing failed.',
+      lastError: message || current.lastError || 'Codex indexing failed.'
+    })).catch(() => {});
+    console.warn('Codex index job failed', { projectId, error: message });
+    return { ok: false, skipped: false, error: message };
+  }
+}
+
+function scheduleCodexIndexWorker(delay = REPO_QUEUE_DELAY_MS) {
+  if (codexIndexWorkerTimer || codexIndexWorkerActive) return;
+  codexIndexWorkerTimer = setTimeout(() => {
+    codexIndexWorkerTimer = null;
+    void runCodexIndexWorker();
+  }, delay);
+}
+
+function enqueueCodexIndexJob(job = {}) {
+  const projectId = String(job?.projectId || '').trim();
+  if (!isValidId(projectId)) return;
+  const existing = codexIndexQueue.get(projectId) || {
+    projectId,
+    force: false,
+    reason: '',
+    enqueuedAt: nowTs()
+  };
+  const merged = {
+    projectId,
+    force: existing.force || Boolean(job?.force),
+    reason: String(job?.reason || existing.reason || '').trim(),
+    enqueuedAt: existing.enqueuedAt || nowTs()
+  };
+  codexIndexQueue.set(projectId, merged);
+  logJobDebug('codex-index', 'enqueue', { job: sanitizeWorkerJob(merged), queueDepth: codexIndexQueue.size });
+  scheduleCodexIndexWorker(REPO_QUEUE_DELAY_MS);
+}
+
+async function runCodexIndexWorker() {
+  if (codexIndexWorkerActive) return;
+  codexIndexWorkerActive = true;
+  let runResult = null;
+  try {
+    const next = codexIndexQueue.entries().next();
+    if (next.done) return;
+    const [key, job] = next.value;
+    codexIndexQueue.delete(key);
+    codexIndexWorkerCurrentJob = {
+      ...sanitizeWorkerJob(job),
+      startedAt: nowTs()
+    };
+    codexIndexWorkerLastRun.startedAt = codexIndexWorkerCurrentJob.startedAt;
+    codexIndexWorkerLastRun.status = 'running';
+    codexIndexWorkerLastRun.error = '';
+    logJobDebug('codex-index', 'start', { job: codexIndexWorkerCurrentJob, queueDepth: codexIndexQueue.size });
+    runResult = await processCodexIndexJob(job);
+    codexIndexWorkerLastRun.finishedAt = nowTs();
+    if (runResult?.ok === false && !runResult?.skipped) {
+      codexIndexWorkerLastRun.status = 'failed';
+      codexIndexWorkerLastRun.error = String(runResult?.error || 'Codex index job failed.');
+      logJobDebug('codex-index', 'fail', { job: codexIndexWorkerCurrentJob, error: codexIndexWorkerLastRun.error, queueDepth: codexIndexQueue.size });
+    } else if (runResult?.skipped) {
+      codexIndexWorkerLastRun.status = 'skipped';
+      codexIndexWorkerLastRun.error = String(runResult?.error || '');
+      logJobDebug('codex-index', 'skip', { job: codexIndexWorkerCurrentJob, reason: codexIndexWorkerLastRun.error, queueDepth: codexIndexQueue.size });
+    } else {
+      codexIndexWorkerLastRun.status = 'completed';
+      codexIndexWorkerLastRun.error = '';
+      logJobDebug('codex-index', 'finish', { job: codexIndexWorkerCurrentJob, queueDepth: codexIndexQueue.size });
+    }
+  } finally {
+    codexIndexWorkerCurrentJob = null;
+    codexIndexWorkerActive = false;
+    if (codexIndexQueue.size) {
+      scheduleCodexIndexWorker(REPO_QUEUE_DELAY_MS);
+    }
+  }
+}
+
+async function enqueuePendingRepositoryJobs() {
+  const index = await readIndex();
+  const projects = Array.isArray(index?.projects) ? index.projects : [];
+  for (const entry of projects) {
+    const projectId = String(entry?.id || '').trim();
+    if (!isValidId(projectId)) continue;
+    const repository = sanitizeRepositoryMeta(entry?.repository, projectId);
+    if (!repository) continue;
+    const shouldSync = repository.status === 'pending' || repository.status === 'cloning';
+    const shouldIndex = repository.indexStatus === 'queued'
+      || repository.indexStatus === 'generating'
+      || repository.guideStatus === 'queued'
+      || repository.guideStatus === 'generating';
+    if (shouldSync) {
+      enqueueRepositoryJob({
+        projectId,
+        resync: true,
+        reason: 'startup-resume'
+      });
+    }
+    if (shouldIndex) {
+      enqueueCodexIndexJob({
+        projectId,
+        reason: 'startup-resume'
+      });
+    }
+  }
+}
+
+async function answerRepositoryQuestion(project, question) {
+  const repository = sanitizeRepositoryMeta(project?.repository, project?.id || '');
+  if (!repository) {
+    throw new Error('Repository is not linked to this project.');
+  }
+  if (repository.status !== 'ready') {
+    throw new Error('Repository is not ready yet. Wait for clone/index completion.');
+  }
+  const clonePath = repository.clonePath || repoCloneDir(project.id);
+  if (!(await fileExists(clonePath))) {
+    throw new Error('Repository clone path is missing on disk.');
+  }
+  const apiKey = await resolveAiProviderKey('openai');
+  if (!apiKey) {
+    throw new Error('Codex SDK requires OPENAI API key in server environment.');
+  }
+  const model = firstNonEmptyString(
+    process.env.ELENWEAVE_CODEX_MODEL,
+    process.env.ELENWEAVE_OPENAI_MODEL,
+    process.env.ELENWEAVE_OPENAI_DEFAULT_MODEL,
+    await resolveAiProviderDefaultModel('openai')
+  );
+
+  let codexResult = null;
+  try {
+    codexResult = await runRepositoryCodexTurn({
+      apiKey,
+      model,
+      workingDirectory: clonePath,
+      threadId: repository.codexThreadId || '',
+      projectName: project?.name || 'Untitled Project',
+      repositoryUrl: repository.url || '',
+      question
+    });
+  } catch (err) {
+    throw new Error(`Codex SDK query failed: ${trimErrorMessage(err) || 'unknown error'}`);
+  }
+
+  let answer = String(codexResult?.answer || '').trim();
+  let citations = Array.isArray(codexResult?.citations)
+    ? codexResult.citations.map((entry, index) => ({
+      id: index + 1,
+      file: String(entry?.file || '').trim(),
+      line: Number(entry?.line || 0) > 0 ? Number(entry.line) : null,
+      snippet: String(entry?.snippet || '').trim()
+    })).filter((entry) => entry.file)
+    : [];
+
+  if (!answer || !citations.length) {
+    const matches = await searchRepositoryForQuestion(clonePath, question);
+    if (!answer) {
+      answer = buildRepositoryFallbackAnswer(question, matches);
+    }
+    if (!citations.length) {
+      citations = matches;
+    }
+  }
+
+  const threadId = String(codexResult?.threadId || repository.codexThreadId || '').trim() || nanoid(24);
+  const nextRepo = await patchProjectRepository(project.id, (current) => ({
+    ...current,
+    codexThreadId: threadId,
+    lastIndexedAt: nowTs(),
+    lastError: ''
+  }));
+  return {
+    answer,
+    citations,
+    threadId: nextRepo?.codexThreadId || threadId
+  };
+}
+
+async function getRepositoryHealthDiagnostics(project) {
+  const repository = sanitizeRepositoryMeta(project?.repository, project?.id || '');
+  if (!repository) {
+    throw new Error('Repository is not linked to this project.');
+  }
+  const clonePath = repository.clonePath || repoCloneDir(project.id);
+  const cloneExists = await fileExists(clonePath);
+  const gitDirExists = cloneExists ? await fileExists(path.join(clonePath, '.git')) : false;
+  const apiKey = await resolveAiProviderKey('openai');
+  const model = firstNonEmptyString(
+    process.env.ELENWEAVE_CODEX_MODEL,
+    process.env.ELENWEAVE_OPENAI_MODEL,
+    process.env.ELENWEAVE_OPENAI_DEFAULT_MODEL,
+    await resolveAiProviderDefaultModel('openai')
+  );
+
+  const codex = getCodexRuntimeDiagnostics({
+    apiKey,
+    model,
+    threadId: repository.codexThreadId || ''
+  });
+  const codexIndex = getCodexRuntimeDiagnostics({
+    apiKey,
+    model,
+    threadId: repository.codexIndexThreadId || ''
+  });
+
+  const issues = [...(Array.isArray(codex.issues) ? codex.issues : [])];
+  issues.push(...(Array.isArray(codexIndex.issues) ? codexIndex.issues : []));
+  if (!cloneExists) {
+    issues.push('Repository clone path does not exist yet.');
+  }
+  if (cloneExists && !gitDirExists) {
+    issues.push('Repository clone path exists but is not a Git repository.');
+  }
+  if (repository.status !== 'ready') {
+    issues.push(`Repository status is "${repository.status || 'pending'}".`);
+  }
+  if (repository.indexStatus === 'error') {
+    issues.push(repository.indexLastError || 'Repository index status is "error".');
+  } else if (repository.createBoardsRequested && repository.indexStatus !== 'ready') {
+    issues.push(`Repository index status is "${repository.indexStatus || 'idle'}".`);
+  }
+
+  const ready = repository.status === 'ready' && cloneExists && gitDirExists && codex.ready;
+  const queuedSyncJob = repoQueue.get(project.id) || null;
+  const runningSyncForProject = repoWorkerCurrentJob && String(repoWorkerCurrentJob.projectId || '') === String(project.id || '');
+  const queuedIndexJob = codexIndexQueue.get(project.id) || null;
+  const runningIndexForProject = codexIndexWorkerCurrentJob && String(codexIndexWorkerCurrentJob.projectId || '') === String(project.id || '');
+
+  return {
+    ready,
+    repositoryStatus: repository.status || 'pending',
+    guideStatus: repository.guideStatus || 'idle',
+    indexStatus: repository.indexStatus || repository.guideStatus || 'idle',
+    indexBoardIds: repository.indexBoardIds || repository.guideBoardIds || [],
+    indexDocPath: repository.indexDocPath || '',
+    indexDocVersion: repository.indexDocVersion || '',
+    indexLastStartedAt: repository.indexLastStartedAt || null,
+    indexLastCompletedAt: repository.indexLastCompletedAt || null,
+    indexLastError: repository.indexLastError || '',
+    threadId: repository.codexThreadId || null,
+    indexThreadId: repository.codexIndexThreadId || null,
+    clone: {
+      path: clonePath,
+      exists: cloneExists,
+      gitRepo: gitDirExists
+    },
+    worker: {
+      workerActive: repoWorkerActive,
+      queueDepth: repoQueue.size,
+      projectQueued: Boolean(queuedSyncJob),
+      projectRunning: Boolean(runningSyncForProject),
+      currentJob: runningSyncForProject ? sanitizeWorkerJob(repoWorkerCurrentJob) : null,
+      queuedJob: queuedSyncJob ? sanitizeWorkerJob(queuedSyncJob) : null,
+      lastRun: { ...repoWorkerLastRun },
+      indexWorkerActive: codexIndexWorkerActive,
+      indexQueueDepth: codexIndexQueue.size,
+      projectIndexQueued: Boolean(queuedIndexJob),
+      projectIndexRunning: Boolean(runningIndexForProject),
+      indexCurrentJob: runningIndexForProject ? sanitizeWorkerJob(codexIndexWorkerCurrentJob) : null,
+      indexQueuedJob: queuedIndexJob ? sanitizeWorkerJob(queuedIndexJob) : null,
+      indexLastRun: { ...codexIndexWorkerLastRun }
+    },
+    codex,
+    codexIndex,
+    issues
+  };
 }
 
 function parseInitialBoardPayload(body) {
@@ -1964,6 +3707,15 @@ async function handleApi(req, res, url) {
     return;
   }
 
+  if (req.method === 'GET' && url.pathname === '/api/debug/jobs') {
+    if (!IS_SERVER_RUNTIME) {
+      sendJson(res, 404, { error: 'ApiDisabled', message: 'API routes are disabled in client runtime mode.' });
+      return;
+    }
+    sendJson(res, 200, { jobs: snapshotJobDebugState() });
+    return;
+  }
+
   if (req.method === 'GET' && url.pathname === '/api/search') {
     const rawQuery = String(url.searchParams.get('q') || '').trim();
     if (!rawQuery) {
@@ -2288,13 +4040,23 @@ async function handleApi(req, res, url) {
     }
     try {
       const body = await readJsonBody(req);
-      const project = await createProject(body?.name);
+      const repositoryUrl = String(body?.repositoryUrl || '').trim();
+      const createBoards = Boolean(body?.createBoards);
+      const project = await createProject(body?.name, { repositoryUrl, createBoards });
+      if (project?.id && project?.repository) {
+        enqueueRepositoryJob({
+          projectId: project.id,
+          resync: true,
+          reason: 'project-create'
+        });
+      }
       sendJson(res, 201, {
         project: {
           id: project.id,
           name: project.name,
           createdAt: project.createdAt,
-          updatedAt: project.updatedAt
+          updatedAt: project.updatedAt,
+          repository: project.repository || null
         }
       });
     } catch (err) {
@@ -2302,6 +4064,127 @@ async function handleApi(req, res, url) {
       sendJson(res, 400, { error: 'InvalidRequest', message: err.message });
     }
     return;
+  }
+
+  const projectRepositoryMatch = url.pathname.match(/^\/api\/projects\/([^/]+)\/repository\/(query|resync|rebuild-guide|health)$/);
+  if (projectRepositoryMatch) {
+    const projectId = decodeId(projectRepositoryMatch[1]);
+    const action = decodeId(projectRepositoryMatch[2]);
+    if (!validateIds(res, projectId)) return;
+
+    const project = await loadProjectMeta(projectId);
+    if (!project) {
+      sendJson(res, 404, { error: 'ProjectNotFound', message: 'Project not found.' });
+      return;
+    }
+
+    if (!project.repository) {
+      sendJson(res, 400, {
+        error: 'RepositoryNotLinked',
+        message: 'This project has no linked repository.'
+      });
+      return;
+    }
+
+    if (action === 'health') {
+      if (req.method !== 'GET') {
+        sendJson(res, 405, { error: 'MethodNotAllowed', message: 'Method not allowed.' });
+        return;
+      }
+      try {
+        const health = await getRepositoryHealthDiagnostics(project);
+        sendJson(res, 200, {
+          health,
+          repository: project.repository || null
+        });
+      } catch (err) {
+        sendJson(res, 400, { error: 'RepositoryHealthFailed', message: err?.message || 'Repository diagnostics failed.' });
+      }
+      return;
+    }
+
+    if (req.method !== 'POST') {
+      sendJson(res, 405, { error: 'MethodNotAllowed', message: 'Method not allowed.' });
+      return;
+    }
+
+    if (action === 'query') {
+      try {
+        const body = await readJsonBody(req);
+        const question = String(body?.question || '').trim();
+        if (!question) {
+          sendJson(res, 400, { error: 'InvalidRequest', message: 'Missing question.' });
+          return;
+        }
+        const result = await answerRepositoryQuestion(project, question);
+        const refreshed = await loadProjectMeta(projectId);
+        sendJson(res, 200, {
+          answer: result.answer,
+          citations: result.citations,
+          threadId: result.threadId,
+          repository: refreshed?.repository || project.repository
+        });
+      } catch (err) {
+        const message = err?.message || 'Repository query failed.';
+        await patchProjectRepository(projectId, (current) => ({
+          ...current,
+          lastError: String(message || '').trim()
+        })).catch(() => {});
+        sendJson(res, 400, { error: 'RepositoryQueryFailed', message });
+      }
+      return;
+    }
+
+    if (isReadOnlyProject(projectId)) {
+      sendReadOnlyError(res, projectId);
+      return;
+    }
+
+    if (action === 'resync') {
+      const nextRepo = await patchProjectRepository(projectId, (current) => ({
+        ...current,
+        status: 'pending',
+        indexStatus: current.createBoardsRequested ? 'queued' : current.indexStatus,
+        guideStatus: current.createBoardsRequested ? 'queued' : current.guideStatus,
+        indexLastError: '',
+        lastError: ''
+      }));
+      enqueueRepositoryJob({
+        projectId,
+        resync: true,
+        reason: 'api-resync'
+      });
+      sendJson(res, 202, {
+        ok: true,
+        queued: true,
+        repository: nextRepo
+      });
+      return;
+    }
+
+    if (action === 'rebuild-guide') {
+      const nextRepo = await patchProjectRepository(projectId, (current) => ({
+        ...current,
+        indexStatus: 'queued',
+        guideStatus: 'queued',
+        indexLastError: '',
+        lastError: ''
+      }));
+      enqueueCodexIndexJob({
+        projectId,
+        force: true,
+        reason: 'api-rebuild-guide'
+      });
+      if (nextRepo?.status !== 'ready') {
+        enqueueRepositoryJob({ projectId, resync: true, reason: 'rebuild-guide-needs-sync' });
+      }
+      sendJson(res, 202, {
+        ok: true,
+        queued: true,
+        repository: nextRepo
+      });
+      return;
+    }
   }
 
   const projectBoardNodesMatch = url.pathname.match(/^\/api\/projects\/([^/]+)\/boards\/([^/]+)\/nodes$/);
@@ -2581,7 +4464,8 @@ async function handleApi(req, res, url) {
           version: project.version || '',
           coverUrl: project.coverUrl || '',
           tags: project.tags || [],
-          remote: project.remote || null
+          remote: project.remote || null,
+          repository: project.repository || null
         },
         boards: sanitizeBoardList(project.boards)
       });
@@ -2741,6 +4625,7 @@ async function start() {
     if (isSearchIndexEmpty()) {
       enqueueRebuildJob();
     }
+    await enqueuePendingRepositoryJobs();
   } else {
     applyReadOnlyConfig({}, []);
   }

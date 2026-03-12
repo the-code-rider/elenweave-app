@@ -1,0 +1,347 @@
+# Codex Integration Guide
+
+This document explains how Codex is integrated in Elenweave, how repository Q&A works end-to-end, and which configs/env vars control behavior.
+
+## Scope
+
+Codex is integrated for project-linked repository assistance (not the generic canvas AI planning flow).
+
+- Server adapter: `server/codex_client.js`
+- Server route orchestration: `server/index.js`
+- App UI surface: repository assistant modal in `app/index.html` + `app/app.js`
+
+## High-level flow
+
+1. User creates a project with an optional GitHub repository URL.
+2. Server stores repository metadata on the project and queues a repository sync worker job.
+3. Repository is cloned to local data root under `repos/<projectId>`.
+4. If `createBoards` was requested, server queues a dedicated Codex indexing worker job.
+5. Codex indexing generates deep documentation + guide boards and persists index metadata.
+6. User opens Repository Assistant and asks a question.
+7. Server runs Codex query turn against the local clone directory, with thread continuity.
+8. Server returns answer + citations and persists updated query thread id.
+9. UI also calls the health endpoint to show diagnostics and effective tuning.
+
+## Data model (project.repository)
+
+Repository metadata is persisted inside each project record and includes:
+
+- `provider`, `owner`, `repo`, `url`, `cloneUrl`
+- `clonePath`, `defaultBranch`
+- `status` (`pending|cloning|ready|error`)
+- `guideStatus` (`idle|queued|generating|ready|error`)
+- `guideBoardIds`
+- `indexStatus` (`idle|queued|generating|ready|error`)
+- `indexBoardIds`
+- `indexDocPath`, `indexDocVersion`
+- `indexLastStartedAt`, `indexLastCompletedAt`, `indexLastError`
+- `createBoardsRequested`
+- `lastClonedAt`, `lastIndexedAt`, `lastError`
+- `codexThreadId` (thread continuity anchor)
+- `codexIndexThreadId` (indexing thread continuity anchor)
+
+`codexThreadId` is updated after successful query turns and reused on later turns.
+`codexIndexThreadId` is updated after successful indexing turns and reused for later rebuilds.
+
+## Clone location
+
+Repository clones live under:
+
+- `<DATA_ROOT>/repos/<projectId>`
+
+`DATA_ROOT` resolution:
+
+- `ELENWEAVE_DATA_DIR` if set
+- otherwise `~/.elenweave`
+
+## API endpoints used by Codex integration
+
+Project bootstrap:
+
+- `POST /api/projects`
+  - optional body fields:
+    - `repositoryUrl` (GitHub URL)
+    - `createBoards` (boolean)
+
+Repository assistant:
+
+- `POST /api/projects/:projectId/repository/query`
+  - body: `{ "question": "..." }`
+  - returns: `{ answer, citations, threadId, repository }`
+- `GET /api/projects/:projectId/repository/health`
+  - returns diagnostics payload (see below)
+- `POST /api/projects/:projectId/repository/resync`
+- `POST /api/projects/:projectId/repository/rebuild-guide`
+
+## Codex adapter behavior (`server/codex_client.js`)
+
+### Prompting
+
+Each query is turned into a repository-scoped prompt that includes:
+
+- project name
+- repository URL
+- user question
+- instruction to answer only from local checkout files
+
+Initial indexing uses a separate prompt that instructs Codex to deeply analyze:
+
+- architecture and module boundaries
+- runtime/data flow
+- storage and persistence mechanics
+- API contracts
+- operational risks
+- concrete next actions
+
+### Structured output contract
+
+Codex is run with an output schema requiring:
+
+- `answer: string`
+- `citations: [{ file, line?, snippet? }]`
+
+Adapter post-processing:
+
+- extracts JSON from plain or fenced output
+- normalizes citations (`\` -> `/`)
+- deduplicates citations
+- caps citations to 16 entries
+- caps snippet length to 320 chars
+
+### Thread continuity
+
+If `codexThreadId` exists:
+
+- adapter tries `resumeThread(threadId, threadOptions)`
+
+If resume fails with thread/session-not-found style error:
+
+- adapter starts a fresh thread and continues
+
+If no thread id exists:
+
+- adapter starts a new thread
+
+Returned thread id is persisted back to project repository metadata.
+
+### Runtime diagnostics
+
+`getCodexRuntimeDiagnostics()` reports:
+
+- SDK available flag
+- API key presence
+- client constructor initialization status
+- whether thread id was provided
+- effective tuning snapshot
+- readiness and issue list
+
+Diagnostics intentionally do constructor-level validation only; it does not force a full network turn.
+
+## Indexing path behavior (`server/index.js`)
+
+Repository processing is split into two in-process worker queues:
+
+- `repository` worker: clone/pull sync only
+- `codexIndex` worker: Codex deep analysis, Markdown guide artifact write, board upsert
+
+The Codex indexing worker writes:
+
+- versioned docs under `<project>/repository/guide-<timestamp>.md`
+- latest doc at `<project>/repository/guide.md`
+- guide boards (project scoped)
+
+## Query path behavior (`server/index.js`)
+
+Before Codex is invoked, server validates:
+
+- repository is linked
+- repository status is `ready`
+- clone path exists on disk
+- OpenAI key is available on server
+
+Then it runs Codex with:
+
+- `workingDirectory = repository.clonePath`
+- `threadId = repository.codexThreadId`
+- resolved model (see precedence below)
+
+Fallback behavior:
+
+- If Codex answer/citations are missing, server falls back to local repository search helpers and synthesizes fallback answer/citations.
+
+On success:
+
+- updates `repository.codexThreadId`
+- updates `repository.lastIndexedAt`
+- clears `repository.lastError`
+
+On query failure:
+
+- writes error text into `repository.lastError`
+
+## Health endpoint payload
+
+`GET /api/projects/:projectId/repository/health` returns:
+
+- `ready` (overall boolean gate for assistant query UI)
+- `repositoryStatus`, `guideStatus`
+- `indexStatus`
+- `threadId`
+- `indexThreadId`
+- `clone`:
+  - `path`
+  - `exists`
+  - `gitRepo`
+- `codex` diagnostics object:
+  - `sdkInstalled`
+  - `hasApiKey`
+  - `clientInitialized`
+  - `threadIdProvided`
+  - `tuning`
+  - `ready`
+  - `issues[]`
+- `codexIndex` diagnostics object (same shape, index-thread context)
+- top-level `issues[]` (clone/status/codex combined concerns)
+
+## Environment variables and config
+
+### 1) OpenAI key/model sources used by Codex
+
+Codex queries rely on OpenAI credentials resolved by server provider logic.
+
+OpenAI API key precedence:
+
+1. `ELENWEAVE_OPENAI_API_KEY`
+2. `OPENAI_API_KEY`
+3. `openaiApiKey` in loaded `config.json`
+
+OpenAI model fallback chain used by repository query path:
+
+1. `ELENWEAVE_CODEX_MODEL` (Codex-specific override)
+2. `ELENWEAVE_OPENAI_MODEL`
+3. `ELENWEAVE_OPENAI_DEFAULT_MODEL`
+4. `openaiModel` from loaded `config.json` (via provider default resolver)
+
+### 2) Codex tuning env vars
+
+These are read in `server/codex_client.js` and mapped into Codex thread options.
+
+- `ELENWEAVE_CODEX_MODEL`
+  - optional model override
+
+- `ELENWEAVE_CODEX_SANDBOX_MODE`
+  - alias: `ELENWEAVE_CODEX_SANDBOX`
+  - allowed: `read-only`, `workspace-write`, `danger-full-access`
+  - default: `read-only`
+
+- `ELENWEAVE_CODEX_APPROVAL_POLICY`
+  - alias: `ELENWEAVE_CODEX_APPROVAL`
+  - allowed: `never`, `on-request`, `on-failure`, `untrusted`
+  - default: `never`
+
+- `ELENWEAVE_CODEX_REASONING`
+  - allowed: `minimal`, `low`, `medium`, `high`, `xhigh`
+  - default: `medium`
+
+- `ELENWEAVE_CODEX_WEB_SEARCH_MODE`
+  - allowed: `disabled`, `cached`, `live`
+  - default: `disabled`
+
+- `ELENWEAVE_CODEX_NETWORK_ACCESS`
+  - truthy: `1`, `true`, `yes`, `on`
+  - default: disabled
+
+Invalid values are normalized to defaults.
+
+### 3) Config file lookup (for `openaiApiKey` / `openaiModel`)
+
+Server checks config paths in this order:
+
+1. `ELENWEAVE_CONFIG` (explicit path)
+2. `ELENWEAVE_AI_CONFIG` (legacy explicit path)
+3. `~/.elenweave/config.json`
+4. `./config.json` (repo root)
+5. `./server/config.json`
+
+## Effective Codex thread options
+
+Adapter builds thread options as:
+
+- `workingDirectory`: repository clone path
+- `skipGitRepoCheck`: `false`
+- `sandboxMode`: from normalized tuning
+- `approvalPolicy`: from normalized tuning
+- `modelReasoningEffort`: from normalized tuning
+- `webSearchMode`: from normalized tuning
+- `networkAccessEnabled`: from normalized tuning
+- `model`: included when resolved
+
+## UI behavior
+
+Repository Assistant modal:
+
+- asks question via `/repository/query`
+- polls `/repository/health`
+- shows:
+  - repository status
+  - diagnostics summary
+  - effective Codex tuning snapshot
+  - health issues
+
+Query input/button are enabled only when repository + diagnostics report ready.
+
+## Minimal example env setup
+
+```bash
+OPENAI_API_KEY=sk-...
+ELENWEAVE_CODEX_MODEL=gpt-5.2
+ELENWEAVE_CODEX_SANDBOX_MODE=read-only
+ELENWEAVE_CODEX_APPROVAL_POLICY=never
+ELENWEAVE_CODEX_REASONING=medium
+ELENWEAVE_CODEX_WEB_SEARCH_MODE=disabled
+ELENWEAVE_CODEX_NETWORK_ACCESS=off
+```
+
+## Troubleshooting
+
+- Health says `Missing OpenAI API key for Codex SDK.`
+  - set `ELENWEAVE_OPENAI_API_KEY` or `OPENAI_API_KEY`, or `openaiApiKey` in config.
+
+- Health says clone path missing / not a git repo.
+  - trigger `POST /repository/resync` and wait until repository status becomes `ready`.
+
+- Queries fail after thread reuse.
+  - adapter automatically retries by starting a fresh thread when resume errors indicate stale/missing thread.
+
+- Health not ready but repo status is `ready`.
+  - inspect `health.codex.issues` and top-level `health.issues` for key/runtime/tuning problems.
+
+## Debugging jobs in real time
+
+Use these to see whether work is queued, running, or failing.
+
+- Repository health per project:
+  - `GET /api/projects/:projectId/repository/health`
+  - includes `worker` block with:
+    - `workerActive`
+    - `queueDepth`
+    - `projectQueued`
+    - `projectRunning`
+    - `currentJob`
+    - `queuedJob`
+    - `lastRun`
+
+- Global worker snapshot:
+- `GET /api/debug/jobs`
+  - returns repository sync worker, codex-index worker, and search-index worker state, queue entries, and last run status.
+
+- Verbose server logs:
+  - set `ELENWEAVE_DEBUG_JOBS=1`
+  - logs enqueue/start/finish/fail events for repository sync, codex-index, and search workers with queue depth.
+
+Example:
+
+```bash
+ELENWEAVE_DEBUG_JOBS=1 npm run server
+curl http://127.0.0.1:8787/api/debug/jobs
+```
