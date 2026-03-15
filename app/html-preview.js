@@ -38,8 +38,28 @@ function resolveTitle(node, fallbackTitle) {
   return node?.props?.title || node?.data?.title || fallbackTitle || 'HTML Preview';
 }
 
-function buildPreviewDocument(html) {
+function buildPreviewDocument(html, nodeId, enableContextBridge) {
   const safeHtml = String(html || '');
+  const safeNodeId = String(nodeId || '');
+  const bridgeScript = enableContextBridge
+    ? [
+      '<script>',
+      '(function(){',
+      `  var BRIDGE_TYPE = 'ew-html-preview-contextmenu-v1';`,
+      `  var NODE_ID = ${JSON.stringify(safeNodeId)};`,
+      "  window.addEventListener('contextmenu', function(event){",
+      '    try {',
+      '      if (event.defaultPrevented) return;',
+      "      window.parent.postMessage({ type: BRIDGE_TYPE, nodeId: NODE_ID, clientX: event.clientX, clientY: event.clientY }, '*');",
+      '      event.preventDefault();',
+      '    } catch (err) {',
+      '      // Ignore bridge errors; parent will handle fallback behavior.',
+      '    }',
+      '  }, false);',
+      '})();',
+      '<\/script>'
+    ].join('\n')
+    : '';
   return [
     '<!doctype html>',
     '<html>',
@@ -54,6 +74,7 @@ function buildPreviewDocument(html) {
     '</head>',
     '<body>',
     safeHtml,
+    bridgeScript,
     '</body>',
     '</html>'
   ].join('');
@@ -70,6 +91,13 @@ export function render({ node }) {
   frame.className = 'ew-html-preview-frame';
   frame.setAttribute('sandbox', 'allow-scripts');
   frame.setAttribute('referrerpolicy', 'no-referrer');
+
+  const dragRail = document.createElement('div');
+  dragRail.className = 'ew-html-preview-drag-rail';
+  dragRail.dataset.ewDrag = 'true';
+  dragRail.dataset.ewSelect = 'true';
+  dragRail.dataset.ewLink = 'true';
+  dragRail.title = 'Drag node';
 
   const edgeTop = document.createElement('div');
   edgeTop.className = 'ew-html-preview-edge is-top';
@@ -88,29 +116,7 @@ export function render({ node }) {
   const cornerSW = document.createElement('div');
   cornerSW.className = 'ew-html-preview-edge is-corner is-sw';
 
-  body.append(placeholder, frame, edgeTop, edgeRight, edgeBottom, edgeLeft, cornerNE, cornerNW, cornerSE, cornerSW);
-  let frameContextMenuHandler = null;
-
-  const bindFrameContextMenu = (nodeId) => {
-    const doc = frame.contentDocument;
-    if (!doc) return;
-    if (frameContextMenuHandler) {
-      doc.removeEventListener('contextmenu', frameContextMenuHandler, true);
-    }
-    frameContextMenuHandler = (event) => {
-      event.preventDefault();
-      event.stopPropagation();
-      const rect = frame.getBoundingClientRect();
-      const clientX = rect.left + event.clientX;
-      const clientY = rect.top + event.clientY;
-      if (typeof window.elenweaveOpenNodeContextMenu === 'function') {
-        window.elenweaveOpenNodeContextMenu({ nodeId, clientX, clientY });
-      }
-    };
-    doc.addEventListener('contextmenu', frameContextMenuHandler, true);
-  };
-
-  frame.addEventListener('load', () => bindFrameContextMenu(node?.id || ''));
+  body.append(placeholder, frame, dragRail, edgeTop, edgeRight, edgeBottom, edgeLeft, cornerNE, cornerNW, cornerSE, cornerSW);
 
   syncBtn.addEventListener('click', (event) => {
     event.preventDefault();
@@ -124,12 +130,11 @@ export function render({ node }) {
     titleEl.textContent = resolveTitle(next, 'HTML Preview');
     const html = next?.data?.html ?? next?.props?.html ?? next?.text ?? '';
     const hasHtml = String(html || '').trim().length > 0;
+    const nodeId = next?.id || node?.id || '';
+    const enableContextBridge = typeof window.elenweaveOpenNodeContextMenu === 'function';
     placeholder.hidden = hasHtml;
     frame.hidden = !hasHtml;
-    frame.srcdoc = hasHtml ? buildPreviewDocument(html) : '';
-    if (hasHtml) {
-      bindFrameContextMenu(next?.id || node?.id || '');
-    }
+    frame.srcdoc = hasHtml ? buildPreviewDocument(html, nodeId, enableContextBridge) : '';
   };
 
   update(node);

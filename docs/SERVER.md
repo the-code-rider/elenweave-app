@@ -186,6 +186,7 @@ When `repositoryUrl` is provided, the server records repository metadata for the
 - `POST /api/projects/:projectId/repository/rebuild-guide`
 - `GET /api/projects/:projectId/repository/health`
 - `GET /api/debug/jobs` (global worker diagnostics)
+- `GET /api/debug/logs` (structured debug log tail)
 
 Notes:
 
@@ -194,6 +195,7 @@ Notes:
 - `repository/resync` reclones/pulls repository metadata (sync worker) and re-queues Codex indexing when project requests guide generation.
 - `repository/rebuild-guide` queues a dedicated Codex indexing job to regenerate repository docs + guide boards.
 - `api/debug/jobs` returns queue/worker state for repository sync jobs, Codex indexing jobs, and search indexing jobs.
+- `api/debug/logs` returns structured debug logs (memory and optional JSONL file tail) for local diagnosis.
 
 ### Boards (project scoped)
 
@@ -333,6 +335,19 @@ Repository assistant queries use Codex SDK and read tuning from server env:
 - `ELENWEAVE_CODEX_NETWORK_ACCESS`
   - values: `1|true|yes|on` enable network; anything else disables
   - default: disabled
+- `ELENWEAVE_COMPONENT_GUIDE_PATH`
+  - optional path override for the component guide injected into Codex indexing and repository Q&A prompts
+  - default: `server/component-guide.md`
+  - Codex indexing fails fast if the guide is unavailable
+
+Debug log env vars:
+
+- `ELENWEAVE_DEBUG_LOGS` (`on|off`) enable JSONL debug log file
+- `ELENWEAVE_DEBUG_LOG_FILE` override JSONL path (default: `<data-root>/logs/dev-debug.jsonl`)
+- `ELENWEAVE_DEBUG_LOG_PREVIEW_CHARS` truncate long text in logs
+- `ELENWEAVE_DEBUG_LOG_MAX_FILE_MB` single file rotation threshold
+- `ELENWEAVE_DEBUG_LOG_MAX_FILES` number of rotated log files to keep
+- `ELENWEAVE_CODEX_EVENT_LOGS` (`on|off`) include streamed Codex turn events (`item.*`, `turn.*`) in `codex-index` debug logs
 
 If `ELENWEAVE_CODEX_MODEL` is unset, model resolution falls back to OpenAI server defaults (`ELENWEAVE_OPENAI_MODEL`, `ELENWEAVE_OPENAI_DEFAULT_MODEL`, configured default model).
 

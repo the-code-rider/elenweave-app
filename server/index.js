@@ -158,6 +158,36 @@ const STOP_WORDS = new Set([
 ]);
 const execFile = promisify(execFileCb);
 const DEBUG_JOBS = normalizeBooleanEnvFlag(process.env.ELENWEAVE_DEBUG_JOBS);
+const DEBUG_LOGS = normalizeBooleanEnvFlag(process.env.ELENWEAVE_DEBUG_LOGS);
+const CODEX_EVENT_LOGS = (() => {
+  const raw = String(process.env.ELENWEAVE_CODEX_EVENT_LOGS || '').trim();
+  if (!raw) return true;
+  return normalizeBooleanEnvFlag(raw);
+})();
+const DEBUG_LOG_PREVIEW_CHARS = (() => {
+  const raw = Number.parseInt(process.env.ELENWEAVE_DEBUG_LOG_PREVIEW_CHARS || '', 10);
+  if (Number.isFinite(raw) && raw > 0) return raw;
+  return 600;
+})();
+const DEBUG_LOG_MAX_FILE_MB = (() => {
+  const raw = Number.parseInt(process.env.ELENWEAVE_DEBUG_LOG_MAX_FILE_MB || '', 10);
+  if (Number.isFinite(raw) && raw > 0) return raw;
+  return 20;
+})();
+const DEBUG_LOG_MAX_FILES = (() => {
+  const raw = Number.parseInt(process.env.ELENWEAVE_DEBUG_LOG_MAX_FILES || '', 10);
+  if (Number.isFinite(raw) && raw > 0) return raw;
+  return 5;
+})();
+const DEBUG_LOG_MAX_FILE_BYTES = Math.max(1024 * 1024, DEBUG_LOG_MAX_FILE_MB * 1024 * 1024);
+const DEBUG_LOG_FILE = path.resolve(String(
+  process.env.ELENWEAVE_DEBUG_LOG_FILE
+  || path.join(DATA_ROOT, 'logs', 'dev-debug.jsonl')
+).trim());
+const COMPONENT_GUIDE_PATH = path.resolve(String(
+  process.env.ELENWEAVE_COMPONENT_GUIDE_PATH
+  || path.join(APP_DIR, 'server', 'component-guide.md')
+).trim());
 
 let searchDb = null;
 let searchQueue = new Map();
@@ -190,6 +220,30 @@ let codexIndexWorkerLastRun = {
   status: 'idle',
   error: ''
 };
+let debugLogSeq = 0;
+let debugLogBuffer = [];
+let debugLogWriteChain = Promise.resolve();
+let componentGuideState = {
+  path: COMPONENT_GUIDE_PATH,
+  available: false,
+  loadedAt: null,
+  mtimeMs: 0,
+  bytes: 0,
+  hash: '',
+  content: '',
+  error: ''
+};
+let codexIndexLiveState = {
+  active: false,
+  projectId: '',
+  startedAt: null,
+  phase: '',
+  phaseStartedAt: null,
+  eventCount: 0,
+  lastEventAt: null,
+  lastEventType: '',
+  lastError: ''
+};
 
 function resolveDataRoot() {
   const fromEnv = String(process.env.ELENWEAVE_DATA_DIR || '').trim();
@@ -202,10 +256,163 @@ function normalizeBooleanEnvFlag(value) {
   return text === '1' || text === 'true' || text === 'yes' || text === 'on';
 }
 
+function truncateDebugText(value, max = DEBUG_LOG_PREVIEW_CHARS) {
+  const text = String(value || '');
+  if (!max || text.length <= max) return text;
+  return `${text.slice(0, max)}...<truncated:${text.length - max}>`;
+}
+
+function normalizeDebugValue(value, depth = 0) {
+  if (value == null) return value;
+  if (typeof value === 'string') return truncateDebugText(value);
+  if (typeof value === 'number' || typeof value === 'boolean') return value;
+  if (typeof value === 'bigint') return String(value);
+  if (depth >= 3) return '[depth-limit]';
+  if (Array.isArray(value)) {
+    return value.slice(0, 20).map((entry) => normalizeDebugValue(entry, depth + 1));
+  }
+  if (typeof value === 'object') {
+    const out = {};
+    const entries = Object.entries(value).slice(0, 40);
+    entries.forEach(([key, row]) => {
+      out[key] = normalizeDebugValue(row, depth + 1);
+    });
+    return out;
+  }
+  return truncateDebugText(String(value));
+}
+
+function snapshotComponentGuideState() {
+  return {
+    path: componentGuideState.path,
+    available: Boolean(componentGuideState.available),
+    loadedAt: componentGuideState.loadedAt || null,
+    mtimeMs: componentGuideState.mtimeMs || 0,
+    bytes: componentGuideState.bytes || 0,
+    hash: componentGuideState.hash || '',
+    error: componentGuideState.error || ''
+  };
+}
+
+function snapshotCodexIndexLiveState() {
+  return {
+    active: Boolean(codexIndexLiveState.active),
+    projectId: codexIndexLiveState.projectId || '',
+    startedAt: codexIndexLiveState.startedAt || null,
+    phase: codexIndexLiveState.phase || '',
+    phaseStartedAt: codexIndexLiveState.phaseStartedAt || null,
+    eventCount: Number(codexIndexLiveState.eventCount || 0),
+    lastEventAt: codexIndexLiveState.lastEventAt || null,
+    lastEventType: codexIndexLiveState.lastEventType || '',
+    lastError: codexIndexLiveState.lastError || ''
+  };
+}
+
+function updateCodexIndexLiveState(patch = {}) {
+  if (!patch || typeof patch !== 'object') return snapshotCodexIndexLiveState();
+  codexIndexLiveState = {
+    ...codexIndexLiveState,
+    ...patch
+  };
+  return snapshotCodexIndexLiveState();
+}
+
+function setCodexIndexPhase(projectId, phase, details = {}) {
+  updateCodexIndexLiveState({
+    active: true,
+    projectId: String(projectId || codexIndexLiveState.projectId || '').trim(),
+    phase: String(phase || '').trim(),
+    phaseStartedAt: nowTs(),
+    lastEventAt: nowTs()
+  });
+  logDebugEvent('info', 'codex-index', 'phase', {
+    projectId: String(projectId || '').trim(),
+    phase: String(phase || '').trim(),
+    ...(details && typeof details === 'object' ? details : {})
+  });
+}
+
+function codexErrorDebugPayload(err) {
+  const stack = String(err?.stack || '').trim();
+  return {
+    error: trimErrorMessage(err),
+    errorName: String(err?.name || '').trim(),
+    errorStack: stack ? truncateDebugText(stack, 6000) : ''
+  };
+}
+
+function pushDebugLogEntry(entry) {
+  debugLogBuffer.push(entry);
+  if (debugLogBuffer.length > 4000) {
+    debugLogBuffer = debugLogBuffer.slice(debugLogBuffer.length - 4000);
+  }
+}
+
+async function rotateDebugLogFilesIfNeeded() {
+  if (!DEBUG_LOGS) return;
+  const stat = await fs.stat(DEBUG_LOG_FILE).catch(() => null);
+  if (!stat || !stat.isFile()) return;
+  if (stat.size < DEBUG_LOG_MAX_FILE_BYTES) return;
+
+  const maxFiles = Math.max(1, DEBUG_LOG_MAX_FILES);
+  for (let idx = maxFiles; idx >= 1; idx -= 1) {
+    const from = `${DEBUG_LOG_FILE}.${idx}`;
+    const to = `${DEBUG_LOG_FILE}.${idx + 1}`;
+    if (idx === maxFiles) {
+      await fs.rm(from, { force: true }).catch(() => {});
+      continue;
+    }
+    const hasFrom = await fs.stat(from).catch(() => null);
+    if (!hasFrom) continue;
+    await fs.rename(from, to).catch(() => {});
+  }
+  await fs.rename(DEBUG_LOG_FILE, `${DEBUG_LOG_FILE}.1`).catch(() => {});
+}
+
+function persistDebugLogEntry(entry) {
+  if (!DEBUG_LOGS) return;
+  const row = `${JSON.stringify(entry)}\n`;
+  debugLogWriteChain = debugLogWriteChain.then(async () => {
+    await fs.mkdir(path.dirname(DEBUG_LOG_FILE), { recursive: true });
+    await rotateDebugLogFilesIfNeeded();
+    await fs.appendFile(DEBUG_LOG_FILE, row, 'utf8');
+  }).catch((err) => {
+    if (DEBUG_JOBS) {
+      console.warn('[debug-log] persist-failed', trimErrorMessage(err));
+    }
+  });
+}
+
+function logDebugEvent(level, scope, event, details = {}) {
+  const normalizedLevel = String(level || 'debug').trim().toLowerCase() || 'debug';
+  const normalizedScope = String(scope || 'app').trim() || 'app';
+  const normalizedEvent = String(event || 'event').trim() || 'event';
+  const payload = details && typeof details === 'object' ? details : { value: details };
+  const entry = {
+    seq: ++debugLogSeq,
+    ts: nowTs(),
+    iso: new Date().toISOString(),
+    level: normalizedLevel,
+    scope: normalizedScope,
+    event: normalizedEvent,
+    details: normalizeDebugValue(payload)
+  };
+  pushDebugLogEntry(entry);
+  persistDebugLogEntry(entry);
+
+  if (DEBUG_JOBS || normalizedLevel === 'warn' || normalizedLevel === 'error') {
+    if (normalizedLevel === 'warn') {
+      console.warn(`[debug-log] ${normalizedScope} ${normalizedEvent}`, entry.details);
+    } else if (normalizedLevel === 'error') {
+      console.error(`[debug-log] ${normalizedScope} ${normalizedEvent}`, entry.details);
+    } else {
+      console.log(`[debug-log] ${normalizedScope} ${normalizedEvent}`, entry.details);
+    }
+  }
+}
+
 function logJobDebug(scope, event, details = {}) {
-  if (!DEBUG_JOBS) return;
-  const payload = details && typeof details === 'object' ? details : {};
-  console.log(`[job-debug] ${scope} ${event}`, payload);
+  logDebugEvent('debug', scope, event, details);
 }
 
 function sanitizeWorkerJob(job) {
@@ -226,6 +433,7 @@ function sanitizeWorkerJob(job) {
 function snapshotJobDebugState() {
   return {
     timestamp: nowTs(),
+    componentGuide: snapshotComponentGuideState(),
     repository: {
       workerActive: repoWorkerActive,
       queueDepth: repoQueue.size,
@@ -238,7 +446,8 @@ function snapshotJobDebugState() {
       queueDepth: codexIndexQueue.size,
       currentJob: sanitizeWorkerJob(codexIndexWorkerCurrentJob),
       queuedJobs: Array.from(codexIndexQueue.values()).slice(0, 50).map((entry) => sanitizeWorkerJob(entry)),
-      lastRun: { ...codexIndexWorkerLastRun }
+      lastRun: { ...codexIndexWorkerLastRun },
+      live: snapshotCodexIndexLiveState()
     },
     search: {
       workerActive: searchWorkerActive,
@@ -248,6 +457,56 @@ function snapshotJobDebugState() {
       lastRun: { ...searchWorkerLastRun }
     }
   };
+}
+
+function matchesDebugLogFilter(entry, filters = {}) {
+  if (!entry || typeof entry !== 'object') return false;
+  if (filters.since && Number(entry.ts || 0) < filters.since) return false;
+  if (filters.scope) {
+    const scope = String(entry.scope || '').trim().toLowerCase();
+    if (scope !== filters.scope) return false;
+  }
+  if (filters.level) {
+    const level = String(entry.level || '').trim().toLowerCase();
+    if (level !== filters.level) return false;
+  }
+  if (filters.projectId) {
+    const projectId = String(entry?.details?.projectId || '').trim();
+    if (projectId !== filters.projectId) return false;
+  }
+  return true;
+}
+
+async function readDebugLogFileTail(maxRows = 200) {
+  const safeRows = Math.max(1, Math.min(2000, Number(maxRows || 200)));
+  const raw = await fs.readFile(DEBUG_LOG_FILE, 'utf8').catch(() => '');
+  if (!raw) return [];
+  const lines = raw.split(/\r?\n/g).filter(Boolean);
+  const out = [];
+  for (const line of lines.slice(Math.max(0, lines.length - (safeRows * 8)))) {
+    try {
+      const parsed = JSON.parse(line);
+      if (parsed && typeof parsed === 'object') {
+        out.push(parsed);
+      }
+    } catch {
+      continue;
+    }
+  }
+  return out.slice(Math.max(0, out.length - safeRows));
+}
+
+async function queryDebugLogs(filters = {}) {
+  const limit = Math.max(1, Math.min(2000, Number(filters.limit || 200)));
+  let source = [...debugLogBuffer];
+  if (DEBUG_LOGS) {
+    const fromFile = await readDebugLogFileTail(limit);
+    if (fromFile.length) {
+      source = fromFile;
+    }
+  }
+  const filtered = source.filter((entry) => matchesDebugLogFilter(entry, filters));
+  return filtered.slice(Math.max(0, filtered.length - limit));
 }
 
 function normalizeSeedPolicy(value) {
@@ -283,6 +542,73 @@ function parseSeedOptions() {
     hasReadOnlyModeOverride: Boolean(readOnlyModeRaw),
     hasReadOnlyForkOverride: Boolean(readOnlyForkRaw)
   };
+}
+
+async function refreshComponentGuideState(force = false) {
+  const targetPath = COMPONENT_GUIDE_PATH;
+  const stat = await fs.stat(targetPath).catch(() => null);
+  if (!stat || !stat.isFile()) {
+    componentGuideState = {
+      ...componentGuideState,
+      path: targetPath,
+      available: false,
+      loadedAt: nowTs(),
+      mtimeMs: 0,
+      bytes: 0,
+      hash: '',
+      content: '',
+      error: `Component guide not found: ${targetPath}`
+    };
+    return componentGuideState;
+  }
+
+  const mtimeMs = Number(stat.mtimeMs || 0);
+  if (!force && componentGuideState.available && componentGuideState.mtimeMs === mtimeMs) {
+    return componentGuideState;
+  }
+
+  try {
+    const raw = await fs.readFile(targetPath, 'utf8');
+    const content = String(raw || '').replace(/\r\n/g, '\n');
+    componentGuideState = {
+      ...componentGuideState,
+      path: targetPath,
+      available: true,
+      loadedAt: nowTs(),
+      mtimeMs,
+      bytes: Buffer.byteLength(content, 'utf8'),
+      hash: createHash('sha1').update(content).digest('hex'),
+      content,
+      error: ''
+    };
+    logDebugEvent('debug', 'component-guide', 'loaded', {
+      path: componentGuideState.path,
+      bytes: componentGuideState.bytes,
+      hash: componentGuideState.hash
+    });
+  } catch (err) {
+    componentGuideState = {
+      ...componentGuideState,
+      path: targetPath,
+      available: false,
+      loadedAt: nowTs(),
+      mtimeMs,
+      bytes: 0,
+      hash: '',
+      content: '',
+      error: trimErrorMessage(err) || `Failed reading ${targetPath}`
+    };
+    logDebugEvent('warn', 'component-guide', 'load-failed', {
+      path: componentGuideState.path,
+      error: componentGuideState.error
+    });
+  }
+  return componentGuideState;
+}
+
+async function getComponentGuideText() {
+  const state = await refreshComponentGuideState(false);
+  return String(state?.content || '');
 }
 
 function sanitizeTagList(input) {
@@ -2100,137 +2426,6 @@ async function analyzeRepository(rootPath) {
   };
 }
 
-function buildGuideBoardsFromAnalysis(analysis, repository) {
-  const topDirs = formatTopMapEntries(analysis.dirCounts, 12);
-  const topExt = formatTopMapEntries(analysis.extCounts, 12);
-  const keyFiles = analysis.files.slice(0, 24).map((file) => `- \`${file}\``);
-  const routeLines = (analysis.routeHints || []).map((route) => `- \`${route}\``);
-  const scripts = analysis.scripts.length ? analysis.scripts : ['- No package scripts detected.'];
-  const repoLabel = `${repository.owner}/${repository.repo}`;
-
-  const architectureSections = [
-    {
-      title: 'Repository Summary',
-      markdown: [
-        `# ${repoLabel}`,
-        '',
-        `- Source: ${repository.url}`,
-        `- Files indexed: ${analysis.fileCount}`,
-        repository.defaultBranch ? `- Default branch: \`${repository.defaultBranch}\`` : '- Default branch: unknown'
-      ].join('\n')
-    },
-    {
-      title: 'Top Directories',
-      markdown: topDirs.length
-        ? ['# Directory Distribution', '', ...topDirs].join('\n')
-        : '# Directory Distribution\n\nNo files discovered.'
-    },
-    {
-      title: 'File Type Profile',
-      markdown: topExt.length
-        ? ['# Extension Distribution', '', ...topExt].join('\n')
-        : '# Extension Distribution\n\nNo file types discovered.'
-    }
-  ];
-
-  const codebaseSections = [
-    {
-      title: 'Key Files',
-      markdown: keyFiles.length
-        ? ['# Sample Files', '', ...keyFiles].join('\n')
-        : '# Sample Files\n\nNo files discovered.'
-    },
-    {
-      title: 'Root Entry Points',
-      markdown: [
-        '# Candidate Entrypoints',
-        '',
-        `- README: ${analysis.readme ? `\`${analysis.readme}\`` : 'not found'}`,
-        `- package.json: ${analysis.files.includes('package.json') ? 'present' : 'not found'}`,
-        `- server/index.js: ${analysis.files.includes('server/index.js') ? 'present' : 'not found'}`,
-        `- app/app.js: ${analysis.files.includes('app/app.js') ? 'present' : 'not found'}`
-      ].join('\n')
-    },
-    {
-      title: 'How To Navigate',
-      markdown: [
-        '# Navigation Strategy',
-        '',
-        '- Start from README or package scripts.',
-        '- Trace runtime entrypoints.',
-        '- Follow API routes and board storage code.',
-        '- Use Repository Assistant for targeted questions.'
-      ].join('\n')
-    }
-  ];
-
-  const runtimeSections = [
-    {
-      title: 'Scripts',
-      markdown: ['# Build / Run Scripts', '', ...scripts].join('\n')
-    },
-    {
-      title: 'API Surface',
-      markdown: routeLines.length
-        ? ['# Route Hints', '', ...routeLines].join('\n')
-        : '# Route Hints\n\nNo `/api/*` patterns detected in sampled files.'
-    },
-    {
-      title: 'Data Flow Notes',
-      markdown: [
-        '# Runtime/Data Flow',
-        '',
-        '- Validate where data root is resolved.',
-        '- Track project -> board -> node persistence.',
-        '- Confirm search/indexing jobs and queue behavior.',
-        '- Review client/server runtime mode switch logic.'
-      ].join('\n')
-    }
-  ];
-
-  const developerSections = [
-    {
-      title: 'Developer Onboarding',
-      markdown: [
-        '# First Steps',
-        '',
-        '- Install dependencies.',
-        '- Run the local server.',
-        '- Open the app and verify project + board flows.',
-        '- Use repo assistant for code navigation questions.'
-      ].join('\n')
-    },
-    {
-      title: 'Verification Checklist',
-      markdown: [
-        '# Manual Checks',
-        '',
-        '- Create/rename/delete project and boards.',
-        '- Confirm board persistence reload.',
-        '- Verify API routes touched by current feature.',
-        '- Validate search and AI paths still work.'
-      ].join('\n')
-    },
-    {
-      title: 'Assistant Usage',
-      markdown: [
-        '# Repository Assistant',
-        '',
-        '- Open the Repo Assistant from the board action row.',
-        '- Ask targeted questions (symbols/routes/files).',
-        '- Answers include citations with file + line references.'
-      ].join('\n')
-    }
-  ];
-
-  return [
-    { name: 'Architecture Overview', payload: buildGuideBoardPayload('Architecture Overview', architectureSections) },
-    { name: 'Codebase Map', payload: buildGuideBoardPayload('Codebase Map', codebaseSections) },
-    { name: 'Runtime & Data Flow', payload: buildGuideBoardPayload('Runtime & Data Flow', runtimeSections) },
-    { name: 'Developer Guide', payload: buildGuideBoardPayload('Developer Guide', developerSections) }
-  ];
-}
-
 function formatGuideCitationRow(citation) {
   const file = String(citation?.file || '').trim();
   if (!file) return '';
@@ -2410,137 +2605,526 @@ function buildGuideMarkdownDocument(guide, repository) {
   return lines.join('\n');
 }
 
-function buildGuideBoardsFromCodexGuide(guide, repository) {
-  const repoLabel = repository?.owner && repository?.repo
-    ? `${repository.owner}/${repository.repo}`
-    : String(repository?.url || 'Repository');
-  const architectureRows = (Array.isArray(guide?.architecture) ? guide.architecture : []).slice(0, 10).map((entry) => [
-    `## ${String(entry?.component || 'Component').trim() || 'Component'}`,
-    '',
-    String(entry?.responsibility || '').trim() || 'No responsibility provided.',
-    '',
-    'Key files:',
-    ...formatGuideBulletRows((entry?.keyFiles || []).map((row) => `\`${row}\``), '- None listed.', 10),
-    '',
-    'Citations:',
-    ...formatGuideCitationLines(entry?.citations, 6)
-  ].join('\n'));
-  const dataFlowRows = (Array.isArray(guide?.dataFlows) ? guide.dataFlows : []).slice(0, 10).map((entry) => [
-    `## ${String(entry?.name || 'Flow').trim() || 'Flow'}`,
-    '',
-    `Trigger: ${String(entry?.trigger || '').trim() || 'not specified'}`,
-    '',
-    'Steps:',
-    ...formatGuideBulletRows(entry?.steps, '- None listed.', 10),
-    '',
-    'Storage touches:',
-    ...formatGuideBulletRows(entry?.storageTouches, '- None listed.', 8),
-    '',
-    'Citations:',
-    ...formatGuideCitationLines(entry?.citations, 6)
-  ].join('\n'));
-  const storageRows = (Array.isArray(guide?.storage) ? guide.storage : []).slice(0, 10).map((entry) => [
-    `## ${String(entry?.system || 'Storage').trim() || 'Storage'}`,
-    '',
-    String(entry?.purpose || '').trim() || 'No purpose provided.',
-    '',
-    `Location: ${String(entry?.location || '').trim() || 'not specified'}`,
-    '',
-    'Access patterns:',
-    ...formatGuideBulletRows(entry?.accessPatterns, '- None listed.', 10),
-    '',
-    'Citations:',
-    ...formatGuideCitationLines(entry?.citations, 6)
-  ].join('\n'));
-  const apiRows = (Array.isArray(guide?.apis) ? guide.apis : []).slice(0, 12).map((entry) => [
-    `## ${String(entry?.surface || 'API surface').trim() || 'API surface'}`,
-    '',
-    String(entry?.contract || '').trim() || 'No contract details provided.',
-    '',
-    String(entry?.notes || '').trim() ? `Notes: ${String(entry.notes || '').trim()}` : '',
-    '',
-    'Citations:',
-    ...formatGuideCitationLines(entry?.citations, 6)
-  ].filter(Boolean).join('\n'));
-  const riskRows = (Array.isArray(guide?.risks) ? guide.risks : []).slice(0, 10).map((entry) => [
-    `## ${String(entry?.risk || 'Risk').trim() || 'Risk'}`,
-    '',
-    `Impact: ${String(entry?.impact || '').trim() || 'not specified'}`,
-    '',
-    `Mitigation: ${String(entry?.mitigation || '').trim() || 'not specified'}`,
-    '',
-    'Citations:',
-    ...formatGuideCitationLines(entry?.citations, 6)
-  ].join('\n'));
+function escapeMermaidLabel(value) {
+  return String(value || '')
+    .replace(/"/g, '\'')
+    .replace(/\r?\n/g, ' ')
+    .slice(0, 120);
+}
 
-  const architectureSections = [
-    {
-      title: 'Repository Summary',
-      markdown: [
-        `# ${repoLabel}`,
-        '',
-        `- Source: ${repository?.url || 'unknown'}`,
-        '',
-        String(guide?.overview || '').trim() || 'No overview provided.'
-      ].join('\n')
-    },
-    ...architectureRows.map((markdown, idx) => ({ title: `Architecture ${idx + 1}`, markdown }))
-  ];
+function dedupeGuideCitations(citations, limit = 40) {
+  if (!Array.isArray(citations)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const row of citations) {
+    const file = String(row?.file || '').trim().replace(/\\/g, '/');
+    if (!file) continue;
+    const lineRaw = Number(row?.line || 0);
+    const line = Number.isFinite(lineRaw) && lineRaw > 0 ? Math.floor(lineRaw) : null;
+    const snippet = String(row?.snippet || '').trim();
+    const key = `${file}:${line || 0}:${snippet}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ file, line, snippet });
+    if (out.length >= limit) break;
+  }
+  return out;
+}
 
-  const flowStorageSections = [
-    {
-      title: 'Runtime Story',
-      markdown: [
-        '# Runtime Startup',
-        '',
-        String(guide?.runtime?.startup || '').trim() || 'No startup narrative provided.',
-        '',
-        'Configuration:',
-        ...formatGuideBulletRows(guide?.runtime?.configuration, '- None listed.', 14),
-        '',
-        'Background jobs:',
-        ...formatGuideBulletRows(guide?.runtime?.backgroundJobs, '- None listed.', 14),
-        '',
-        'Citations:',
-        ...formatGuideCitationLines(guide?.runtime?.citations, 8)
-      ].join('\n')
-    },
-    ...dataFlowRows.map((markdown, idx) => ({ title: `Data Flow ${idx + 1}`, markdown })),
-    ...storageRows.map((markdown, idx) => ({ title: `Storage ${idx + 1}`, markdown }))
-  ];
+function collectGuideCitations(guide, mode = 'global') {
+  const rows = [];
+  const pushRows = (items) => {
+    if (!Array.isArray(items)) return;
+    items.forEach((entry) => {
+      if (!entry || typeof entry !== 'object') return;
+      if (Array.isArray(entry.citations)) {
+        rows.push(...entry.citations);
+      }
+    });
+  };
+  if (mode === 'architecture') pushRows(guide?.architecture);
+  if (mode === 'flow') {
+    pushRows(guide?.dataFlows);
+    if (Array.isArray(guide?.runtime?.citations)) rows.push(...guide.runtime.citations);
+  }
+  if (mode === 'api') pushRows(guide?.apis);
+  if (mode === 'risk') pushRows(guide?.risks);
+  if (mode === 'global' && Array.isArray(guide?.citations)) rows.push(...guide.citations);
+  if (!rows.length && Array.isArray(guide?.citations)) rows.push(...guide.citations);
+  return dedupeGuideCitations(rows, 60);
+}
 
-  const apiSections = [
-    {
-      title: 'API Surfaces',
-      markdown: apiRows.length
-        ? ['# API Contracts', '', ...apiRows].join('\n\n')
-        : '# API Contracts\n\nNo API surfaces documented.'
+function detectSnippetLanguage(filePath) {
+  const ext = path.extname(String(filePath || '').toLowerCase());
+  const byExt = {
+    '.js': 'javascript',
+    '.jsx': 'javascript',
+    '.ts': 'typescript',
+    '.tsx': 'typescript',
+    '.json': 'json',
+    '.md': 'markdown',
+    '.html': 'html',
+    '.css': 'css',
+    '.py': 'python',
+    '.go': 'go',
+    '.rs': 'rust',
+    '.java': 'java',
+    '.sh': 'bash',
+    '.yml': 'yaml',
+    '.yaml': 'yaml'
+  };
+  return byExt[ext] || 'text';
+}
+
+async function buildCodeSnippetNodeFromCitation(clonePath, citation, x, y, titlePrefix) {
+  if (!clonePath || !citation?.file) return null;
+  const relPath = String(citation.file || '').replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!relPath) return null;
+  const text = await readRepositoryFileSample(clonePath, relPath, 220 * 1024).catch(() => '');
+  if (!text) return null;
+  const lines = String(text || '').split(/\r?\n/g);
+  if (!lines.length) return null;
+  const lineRaw = Number(citation?.line || 0);
+  const anchor = Number.isFinite(lineRaw) && lineRaw > 0 ? Math.min(lines.length, Math.max(1, Math.floor(lineRaw))) : 1;
+  const start = Math.max(1, anchor - 4);
+  const end = Math.min(lines.length, anchor + 10);
+  const segment = [];
+  for (let idx = start; idx <= end; idx += 1) {
+    const lineText = String(lines[idx - 1] || '');
+    segment.push(`${String(idx).padStart(4, ' ')}| ${lineText}`);
+  }
+  const code = `// ${relPath}:${start}-${end}\n${segment.join('\n')}`.slice(0, 3200);
+  const title = `${String(titlePrefix || 'Code').trim()}: ${path.basename(relPath)}`;
+  return {
+    id: nanoid(12),
+    type: 'html',
+    component: 'CodeSnippet',
+    x,
+    y,
+    w: 380,
+    h: 440,
+    props: {
+      title,
+      filename: relPath,
+      language: detectSnippetLanguage(relPath)
     },
-    {
-      title: 'Global Citations',
-      markdown: ['# Core Evidence', '', ...formatGuideCitationLines(guide?.citations, 20)].join('\n')
+    data: {
+      code
     }
-  ];
+  };
+}
 
-  const riskSections = [
-    {
-      title: 'Operational Risks',
-      markdown: riskRows.length
-        ? ['# Risks', '', ...riskRows].join('\n\n')
-        : '# Risks\n\nNo risks documented.'
-    },
-    {
-      title: 'Next Actions',
-      markdown: ['# Recommended Actions', '', ...formatGuideBulletRows(guide?.nextActions, '- No next actions suggested.', 16)].join('\n')
+async function buildCodeSnippetNodesForBoard(clonePath, citations, options = {}) {
+  const maxCount = Math.max(0, Number(options.maxCount || 2));
+  if (!maxCount) return [];
+  const startX = Number(options.startX || 580);
+  const startY = Number(options.startY || 520);
+  const colGap = Number(options.colGap || 420);
+  const rowGap = Number(options.rowGap || 460);
+  const titlePrefix = String(options.titlePrefix || 'Code').trim() || 'Code';
+  const out = [];
+  const seen = new Set();
+  for (const citation of citations || []) {
+    if (out.length >= maxCount) break;
+    const key = `${String(citation?.file || '').trim()}:${Number(citation?.line || 0)}`;
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    const index = out.length;
+    const col = index % 2;
+    const row = Math.floor(index / 2);
+    const x = startX + (col * colGap);
+    const y = startY + (row * rowGap);
+    // eslint-disable-next-line no-await-in-loop
+    const node = await buildCodeSnippetNodeFromCitation(clonePath, citation, x, y, titlePrefix);
+    if (!node) continue;
+    out.push(node);
+  }
+  return out;
+}
+
+function buildArchitectureMermaid(guide) {
+  const rows = Array.isArray(guide?.architecture) ? guide.architecture.slice(0, 8) : [];
+  if (!rows.length) return 'flowchart LR\n  A[Repository] --> B[No architecture components found]';
+  const lines = ['flowchart LR'];
+  rows.forEach((entry, index) => {
+    const id = `C${index + 1}`;
+    lines.push(`  ${id}["${escapeMermaidLabel(entry?.component || `Component ${index + 1}`)}"]`);
+    if (index > 0) {
+      lines.push(`  C${index} --> ${id}`);
     }
-  ];
+  });
+  return lines.join('\n');
+}
 
+function buildDataFlowMermaid(guide) {
+  const flows = Array.isArray(guide?.dataFlows) ? guide.dataFlows.slice(0, 6) : [];
+  if (!flows.length) return 'flowchart TD\n  A[Request] --> B[No detailed data flows captured]';
+  const lines = ['flowchart TD'];
+  flows.forEach((entry, idx) => {
+    const root = `F${idx + 1}`;
+    lines.push(`  ${root}["${escapeMermaidLabel(entry?.name || `Flow ${idx + 1}`)}"]`);
+    const trigger = `T${idx + 1}`;
+    lines.push(`  ${trigger}["${escapeMermaidLabel(entry?.trigger || 'Trigger')}"]`);
+    lines.push(`  ${root} --> ${trigger}`);
+    const steps = Array.isArray(entry?.steps) ? entry.steps.slice(0, 3) : [];
+    let prev = trigger;
+    steps.forEach((step, stepIdx) => {
+      const id = `S${idx + 1}_${stepIdx + 1}`;
+      lines.push(`  ${id}["${escapeMermaidLabel(step || `Step ${stepIdx + 1}`)}"]`);
+      lines.push(`  ${prev} --> ${id}`);
+      prev = id;
+    });
+  });
+  return lines.join('\n');
+}
+
+function buildApiMermaid(guide) {
+  const apis = Array.isArray(guide?.apis) ? guide.apis.slice(0, 8) : [];
+  if (!apis.length) return 'flowchart LR\n  A[API Surface] --> B[No API contracts captured]';
+  const lines = ['flowchart LR'];
+  apis.forEach((entry, idx) => {
+    const surface = `P${idx + 1}`;
+    const contract = `K${idx + 1}`;
+    lines.push(`  ${surface}["${escapeMermaidLabel(entry?.surface || `Surface ${idx + 1}`)}"]`);
+    lines.push(`  ${contract}["${escapeMermaidLabel(entry?.contract || 'Contract')}"]`);
+    lines.push(`  ${surface} --> ${contract}`);
+  });
+  return lines.join('\n');
+}
+
+function buildRiskMermaid(guide) {
+  const risks = Array.isArray(guide?.risks) ? guide.risks.slice(0, 6) : [];
+  if (!risks.length) return 'flowchart TB\n  A[Risk Register] --> B[No risks documented]';
+  const lines = ['flowchart TB'];
+  risks.forEach((entry, idx) => {
+    const riskId = `R${idx + 1}`;
+    const mitId = `M${idx + 1}`;
+    lines.push(`  ${riskId}["${escapeMermaidLabel(entry?.risk || `Risk ${idx + 1}`)}"]`);
+    lines.push(`  ${mitId}["${escapeMermaidLabel(entry?.mitigation || 'Mitigation')}"]`);
+    lines.push(`  ${riskId} --> ${mitId}`);
+  });
+  return lines.join('\n');
+}
+
+function buildLegendSvg() {
   return [
-    { name: 'Architecture Overview', payload: buildGuideBoardPayload('Architecture Overview', architectureSections) },
-    { name: 'Runtime & Data Flow', payload: buildGuideBoardPayload('Runtime & Data Flow', flowStorageSections) },
-    { name: 'API & Contracts', payload: buildGuideBoardPayload('API & Contracts', apiSections) },
-    { name: 'Risks & Next Actions', payload: buildGuideBoardPayload('Risks & Next Actions', riskSections) }
-  ];
+    '<svg viewBox="0 0 380 170" xmlns="http://www.w3.org/2000/svg">',
+    '<rect x="18" y="18" width="100" height="34" rx="7" fill="#d8efff"/>',
+    '<text x="30" y="40" font-size="12" fill="#1c3551">Flow stage</text>',
+    '<rect x="138" y="18" width="100" height="34" rx="7" fill="#ffe9b8"/>',
+    '<text x="152" y="40" font-size="12" fill="#4b3a12">Decision</text>',
+    '<rect x="258" y="18" width="100" height="34" rx="7" fill="#ffd1d1"/>',
+    '<text x="273" y="40" font-size="12" fill="#4d1c1c">Risk</text>',
+    '<line x1="68" y1="84" x2="310" y2="84" stroke="#5d7290" stroke-width="2"/>',
+    '<polygon points="310,84 300,79 300,89" fill="#5d7290"/>',
+    '<text x="20" y="112" font-size="12" fill="#1f2c3a">Arrows map dependencies / control flow</text>',
+    '<text x="20" y="132" font-size="12" fill="#1f2c3a">Generated from Codex index output</text>',
+    '</svg>'
+  ].join('');
+}
+
+function createGuideBoardPayload(name, nodes, edges = [], meta = null) {
+  const safeNodes = Array.isArray(nodes) ? nodes.filter(Boolean) : [];
+  const safeEdges = Array.isArray(edges) ? edges.filter(Boolean) : [];
+  return {
+    name,
+    meta: meta && typeof meta === 'object' ? meta : null,
+    nodeOrder: safeNodes.map((node) => node.id),
+    nodes: safeNodes,
+    edges: safeEdges.map((edge) => ({
+      id: edge.id || nanoid(12),
+      from: edge.from,
+      to: edge.to,
+      label: String(edge.label || '').trim()
+    })),
+    notifications: []
+  };
+}
+
+const GUIDE_BOARD_NODE_TYPES = new Set(['text', 'html-text', 'html']);
+const GUIDE_BOARD_COMPONENT_ALLOWLIST = new Set([
+  'MarkdownBlock',
+  'MermaidBlock',
+  'CodeSnippet',
+  'SvgBlock',
+  'ImageViewer',
+  'HtmlPreview',
+  'OptionPicker',
+  'TextInput',
+  'DateTimeInput',
+  'SliderInput',
+  'MultiChoice',
+  'VideoPlayer',
+  'AudioPlayer',
+  'LineChart',
+  'AreaChart',
+  'BarChart',
+  'ScatterChart',
+  'HeatmapChart',
+  'RadarChart',
+  'SparklineChart'
+]);
+
+function normalizeGuideBoardKey(value, fallback = '') {
+  const raw = String(value || '').trim().toLowerCase();
+  const normalized = raw.replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 90);
+  if (normalized) return normalized;
+  const alt = String(fallback || '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 90);
+  return alt || `guide-board-${nanoid(4).toLowerCase()}`;
+}
+
+function sanitizeGuideBoardName(value, fallback = 'Repository Guide') {
+  const text = String(value || '').trim().slice(0, 180);
+  if (text) return text;
+  const alt = String(fallback || '').trim().slice(0, 180);
+  return alt || 'Repository Guide';
+}
+
+function clampGuideNumber(value, fallback, min, max) {
+  const raw = Number(value);
+  if (!Number.isFinite(raw)) return fallback;
+  if (raw < min) return min;
+  if (raw > max) return max;
+  return Math.round(raw);
+}
+
+function sanitizeGuideJsonValue(value, depth = 0) {
+  if (value == null) return null;
+  if (typeof value === 'string') return String(value).slice(0, 5000);
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value === 'boolean') return value;
+  if (depth >= 4) return null;
+  if (Array.isArray(value)) return value.slice(0, 40).map((entry) => sanitizeGuideJsonValue(entry, depth + 1));
+  if (typeof value === 'object') {
+    const out = {};
+    const entries = Object.entries(value).slice(0, 80);
+    for (const [key, row] of entries) {
+      const nextKey = String(key || '').trim().slice(0, 120);
+      if (!nextKey) continue;
+      out[nextKey] = sanitizeGuideJsonValue(row, depth + 1);
+    }
+    return out;
+  }
+  return null;
+}
+
+function sanitizeGuideNodeType(value) {
+  const type = String(value || '').trim().toLowerCase();
+  return GUIDE_BOARD_NODE_TYPES.has(type) ? type : 'html';
+}
+
+function sanitizeGuideNodeComponent(value, nodeType) {
+  if (nodeType !== 'html') return null;
+  const component = String(value || '').trim();
+  if (GUIDE_BOARD_COMPONENT_ALLOWLIST.has(component)) return component;
+  return 'MarkdownBlock';
+}
+
+function normalizeGuideCitations(citations, limit = 40) {
+  if (!Array.isArray(citations)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const row of citations) {
+    const file = String(row?.file || '').trim().replace(/\\/g, '/');
+    if (!file) continue;
+    const lineRaw = Number(row?.line || 0);
+    const line = Number.isFinite(lineRaw) && lineRaw > 0 ? Math.floor(lineRaw) : null;
+    const snippet = String(row?.snippet || '').trim().slice(0, 320);
+    const key = `${file}:${line || 0}:${snippet}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ file, line, snippet });
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+function ensureGuideNodeData(component, data, fallbackText) {
+  const nextData = data && typeof data === 'object' ? { ...data } : {};
+  if (component === 'MarkdownBlock') {
+    if (!String(nextData.markdown || '').trim()) {
+      nextData.markdown = fallbackText || 'No details provided.';
+    }
+    return nextData;
+  }
+  if (component === 'MermaidBlock') {
+    if (!String(nextData.mermaid || '').trim()) {
+      nextData.mermaid = 'flowchart LR\n  A[Analysis] --> B[Details unavailable]';
+    }
+    return nextData;
+  }
+  if (component === 'CodeSnippet') {
+    if (!String(nextData.code || '').trim()) {
+      nextData.code = `// ${fallbackText || 'Code sample unavailable.'}`;
+    }
+    return nextData;
+  }
+  if (component === 'SvgBlock') {
+    if (!String(nextData.svg || '').trim()) {
+      nextData.svg = '<svg viewBox="0 0 320 120" xmlns="http://www.w3.org/2000/svg"><text x="16" y="52" font-size="14">SVG detail unavailable</text></svg>';
+    }
+    return nextData;
+  }
+  if (component === 'ImageViewer') {
+    if (!String(nextData.src || '').trim()) {
+      nextData.src = '';
+    }
+    return nextData;
+  }
+  return nextData;
+}
+
+function materializeGuideBoardSpec(rawBoard, index = 0) {
+  const boardKey = normalizeGuideBoardKey(rawBoard?.boardKey, rawBoard?.name || `guide-board-${index + 1}`);
+  const boardName = sanitizeGuideBoardName(rawBoard?.name, `Guide Board ${index + 1}`);
+  const objective = String(rawBoard?.objective || '').trim().slice(0, 2000);
+  const warnings = [];
+  const nodeIdByKey = new Map();
+  const nodes = [];
+  const rawNodes = Array.isArray(rawBoard?.nodes) ? rawBoard.nodes : [];
+
+  rawNodes.forEach((row, nodeIndex) => {
+    const nodeRaw = row && typeof row === 'object' ? row : {};
+    const key = normalizeGuideBoardKey(nodeRaw.key, `node-${nodeIndex + 1}`);
+    if (nodeIdByKey.has(key)) {
+      warnings.push(`Duplicate node key "${key}" in board "${boardKey}" skipped.`);
+      return;
+    }
+    const type = sanitizeGuideNodeType(nodeRaw.type);
+    const component = sanitizeGuideNodeComponent(nodeRaw.component, type);
+    const text = String(nodeRaw.text || '').trim().slice(0, 5000);
+    const props = sanitizeGuideJsonValue(nodeRaw.props) || {};
+    const data = sanitizeGuideJsonValue(nodeRaw.data) || {};
+    const fallbackText = objective || boardName;
+    const nextNode = {
+      id: nanoid(12),
+      type,
+      x: clampGuideNumber(nodeRaw.x, 80 + (nodeIndex * 110), -6000, 6000),
+      y: clampGuideNumber(nodeRaw.y, 80 + (nodeIndex * 80), -6000, 6000),
+      w: clampGuideNumber(nodeRaw.w, type === 'html-text' ? 360 : 420, 140, 2600),
+      h: clampGuideNumber(nodeRaw.h, type === 'html-text' ? 180 : 260, 80, 2600)
+    };
+    if (type === 'html') {
+      nextNode.component = component;
+      nextNode.props = props;
+      nextNode.data = ensureGuideNodeData(component, data, fallbackText);
+    } else if (type === 'html-text') {
+      nextNode.text = text || fallbackText || 'Guide note';
+    } else {
+      nextNode.text = text || fallbackText || 'Guide note';
+    }
+    nodes.push(nextNode);
+    nodeIdByKey.set(key, nextNode.id);
+  });
+
+  if (!nodes.length) {
+    const fallbackNode = {
+      id: nanoid(12),
+      type: 'html',
+      component: 'MarkdownBlock',
+      x: 80,
+      y: 80,
+      w: 520,
+      h: 300,
+      props: { title: boardName },
+      data: {
+        markdown: objective || 'Codex did not emit valid board nodes for this section.'
+      }
+    };
+    nodes.push(fallbackNode);
+    nodeIdByKey.set('fallback', fallbackNode.id);
+    warnings.push(`Board "${boardKey}" had no valid nodes; inserted fallback MarkdownBlock.`);
+  }
+
+  const edges = [];
+  const rawEdges = Array.isArray(rawBoard?.edges) ? rawBoard.edges : [];
+  rawEdges.forEach((row) => {
+    const edgeRaw = row && typeof row === 'object' ? row : {};
+    const fromKey = normalizeGuideBoardKey(edgeRaw.from);
+    const toKey = normalizeGuideBoardKey(edgeRaw.to);
+    const from = nodeIdByKey.get(fromKey);
+    const to = nodeIdByKey.get(toKey);
+    if (!from || !to) {
+      warnings.push(`Edge "${fromKey}" -> "${toKey}" skipped in board "${boardKey}" (missing node key).`);
+      return;
+    }
+    edges.push({
+      id: nanoid(12),
+      from,
+      to,
+      label: String(edgeRaw.label || '').trim().slice(0, 200),
+      citations: normalizeGuideCitations(edgeRaw.citations, 8)
+    });
+  });
+
+  const citations = normalizeGuideCitations(rawBoard?.citations, 24);
+  return {
+    boardKey,
+    name: boardName,
+    objective,
+    warnings,
+    citations,
+    payload: createGuideBoardPayload(boardName, nodes, edges, {
+      guide: {
+        managedBy: 'codex-index',
+        boardKey,
+        objective,
+        archived: false,
+        stale: false,
+        citations
+      }
+    })
+  };
+}
+
+function extractGuideMetaFromBoardPayload(payload) {
+  const guide = payload?.meta?.guide;
+  if (!guide || typeof guide !== 'object') return null;
+  if (String(guide.managedBy || '').trim() !== 'codex-index') return null;
+  const boardKey = normalizeGuideBoardKey(guide.boardKey || '');
+  if (!boardKey) return null;
+  return {
+    boardKey,
+    archived: Boolean(guide.archived),
+    stale: Boolean(guide.stale),
+    objective: String(guide.objective || '').trim().slice(0, 2000),
+    citations: normalizeGuideCitations(guide.citations, 24)
+  };
+}
+
+async function loadManagedGuideBoards(projectId, metaBoards = []) {
+  const out = [];
+  for (const row of metaBoards) {
+    const boardId = String(row?.id || '').trim();
+    if (!isValidId(boardId)) continue;
+    // eslint-disable-next-line no-await-in-loop
+    const payload = await loadBoard(projectId, boardId);
+    if (!payload) continue;
+    const guideMeta = extractGuideMetaFromBoardPayload(payload);
+    if (!guideMeta) continue;
+    out.push({
+      id: boardId,
+      name: String(payload.name || row?.name || 'Untitled').trim(),
+      payload,
+      guideMeta
+    });
+  }
+  return out;
+}
+
+async function buildGuideBoardsFromCodexGuide(guide, repository, options = {}) {
+  const rawBoards = Array.isArray(guide?.boards) ? guide.boards : [];
+  if (!rawBoards.length) return [];
+  const out = [];
+  const seen = new Set();
+  for (let index = 0; index < rawBoards.length; index += 1) {
+    const spec = materializeGuideBoardSpec(rawBoards[index], index);
+    if (!spec || !spec.boardKey) continue;
+    if (seen.has(spec.boardKey)) continue;
+    seen.add(spec.boardKey);
+    out.push(spec);
+  }
+  return out;
 }
 
 async function writeRepositoryGuideArtifacts(projectId, markdown) {
@@ -2554,34 +3138,150 @@ async function writeRepositoryGuideArtifacts(projectId, markdown) {
   return { version, versionPath, latestPath };
 }
 
-async function upsertGuideBoards(projectId, boardSpecs) {
+async function upsertGuideBoards(projectId, boardSpecs, options = {}) {
   const meta = await loadProjectMeta(projectId);
-  if (!meta) return [];
-  const nameMap = new Map();
-  (meta.boards || []).forEach((board) => {
-    nameMap.set(String(board.name || '').toLowerCase(), board.id);
+  if (!meta) {
+    return {
+      activeBoardIds: [],
+      createdBoardIds: [],
+      updatedBoardIds: [],
+      archivedBoardIds: [],
+      warnings: [],
+      skippedCount: 0
+    };
+  }
+  const now = Number(options.runTs || nowTs());
+  const managedBoards = await loadManagedGuideBoards(projectId, meta.boards || []);
+  const managedByKey = new Map();
+  managedBoards.forEach((entry) => {
+    if (!managedByKey.has(entry.guideMeta.boardKey)) {
+      managedByKey.set(entry.guideMeta.boardKey, entry);
+    }
   });
-  const boardIds = [];
+
+  const activeBoardIds = [];
+  const createdBoardIds = [];
+  const updatedBoardIds = [];
+  const archivedBoardIds = [];
+  const warnings = [];
+  let skippedCount = 0;
+  const seenKeys = new Set();
+
   for (const spec of boardSpecs) {
-    const boardName = String(spec?.name || '').trim();
-    if (!boardName) continue;
-    const existingId = nameMap.get(boardName.toLowerCase()) || '';
-    if (existingId) {
-      await saveBoardForProject(projectId, existingId, {
-        ...spec.payload,
-        id: existingId,
-        name: boardName
-      });
-      boardIds.push(existingId);
+    const boardKey = normalizeGuideBoardKey(spec?.boardKey, spec?.name || '');
+    if (!boardKey) {
+      skippedCount += 1;
+      warnings.push('Skipped generated board with missing boardKey.');
       continue;
     }
-    const created = await createBoard(projectId, boardName, spec.payload);
+    if (seenKeys.has(boardKey)) {
+      skippedCount += 1;
+      warnings.push(`Skipped duplicate generated boardKey "${boardKey}".`);
+      continue;
+    }
+    seenKeys.add(boardKey);
+    if (Array.isArray(spec?.warnings) && spec.warnings.length) {
+      warnings.push(...spec.warnings.slice(0, 20));
+    }
+
+    const boardName = sanitizeGuideBoardName(spec?.name, boardKey);
+    const boardObjective = String(spec?.objective || '').trim().slice(0, 2000);
+    const boardCitations = normalizeGuideCitations(spec?.citations, 24);
+    const payload = {
+      ...(spec?.payload || {}),
+      name: boardName,
+      meta: {
+        ...(spec?.payload?.meta && typeof spec.payload.meta === 'object' ? spec.payload.meta : {}),
+        guide: {
+          managedBy: 'codex-index',
+          boardKey,
+          objective: boardObjective,
+          archived: false,
+          stale: false,
+          generatedAt: now,
+          lastIndexedAt: now,
+          citations: boardCitations
+        }
+      }
+    };
+
+    const existing = managedByKey.get(boardKey);
+    if (existing?.id) {
+      // eslint-disable-next-line no-await-in-loop
+      const saved = await saveBoardForProject(projectId, existing.id, {
+        ...payload,
+        id: existing.id,
+        name: boardName
+      });
+      if (saved?.id) {
+        activeBoardIds.push(saved.id);
+        updatedBoardIds.push(saved.id);
+        logDebugEvent('info', 'codex-index', 'board-upsert', {
+          projectId,
+          boardId: saved.id,
+          boardKey,
+          name: boardName,
+          action: 'updated'
+        });
+      }
+      continue;
+    }
+
+    // eslint-disable-next-line no-await-in-loop
+    const created = await createBoard(projectId, boardName, payload);
     if (created?.id) {
-      boardIds.push(created.id);
-      nameMap.set(boardName.toLowerCase(), created.id);
+      activeBoardIds.push(created.id);
+      createdBoardIds.push(created.id);
+      logDebugEvent('info', 'codex-index', 'board-upsert', {
+        projectId,
+        boardId: created.id,
+        boardKey,
+        name: boardName,
+        action: 'created'
+      });
     }
   }
-  return boardIds;
+
+  const activeSet = new Set(activeBoardIds);
+  for (const existing of managedBoards) {
+    if (activeSet.has(existing.id)) continue;
+    const boardKey = existing.guideMeta.boardKey;
+    const archivedPayload = {
+      ...existing.payload,
+      meta: {
+        ...(existing.payload?.meta && typeof existing.payload.meta === 'object' ? existing.payload.meta : {}),
+        guide: {
+          ...existing.guideMeta,
+          managedBy: 'codex-index',
+          boardKey,
+          archived: true,
+          stale: true,
+          archivedAt: now,
+          lastIndexedAt: now
+        }
+      }
+    };
+    // eslint-disable-next-line no-await-in-loop
+    const saved = await saveBoardForProject(projectId, existing.id, archivedPayload);
+    if (saved?.id) {
+      archivedBoardIds.push(saved.id);
+      logDebugEvent('info', 'codex-index', 'board-archive-stale', {
+        projectId,
+        boardId: saved.id,
+        boardKey,
+        name: existing.name
+      });
+    }
+  }
+
+  return {
+    activeBoardIds,
+    createdBoardIds,
+    updatedBoardIds,
+    archivedBoardIds,
+    warnings,
+    skippedCount
+  };
 }
 
 async function patchProjectRepository(projectId, updater) {
@@ -2802,8 +3502,85 @@ async function processCodexIndexJob(job) {
     process.env.ELENWEAVE_OPENAI_DEFAULT_MODEL,
     await resolveAiProviderDefaultModel('openai')
   );
+  const componentGuideText = await getComponentGuideText();
+  if (!String(componentGuideText || '').trim()) {
+    const message = componentGuideState.error || 'Component guide is required for Codex indexing.';
+    await patchProjectRepository(projectId, (current) => ({
+      ...current,
+      guideStatus: 'error',
+      indexStatus: 'error',
+      indexLastError: message,
+      lastError: message
+    })).catch(() => {});
+    logDebugEvent('error', 'codex-index', 'missing-component-guide', {
+      projectId,
+      path: componentGuideState.path,
+      error: message
+    });
+    return { ok: false, skipped: false, error: message };
+  }
+  const codexStart = nowTs();
+  let codexTurnEventCount = 0;
+  let codexTurnUpdateCount = 0;
+  const onCodexTurnEvent = (event) => {
+    codexTurnEventCount += 1;
+    const eventType = String(event?.type || '').trim();
+    const itemType = String(event?.itemType || '').trim();
+    updateCodexIndexLiveState({
+      eventCount: codexTurnEventCount,
+      lastEventAt: nowTs(),
+      lastEventType: itemType ? `${eventType}:${itemType}` : eventType
+    });
+
+    let shouldLog = true;
+    if (eventType === 'item.updated') {
+      codexTurnUpdateCount += 1;
+      if (itemType === 'command_execution') {
+        const status = String(event?.status || '').trim().toLowerCase();
+        const hasExitCode = Object.prototype.hasOwnProperty.call(event || {}, 'exitCode');
+        shouldLog = status === 'completed' || status === 'failed' || hasExitCode || (codexTurnUpdateCount % 3 === 1);
+      } else {
+        shouldLog = codexTurnUpdateCount % 5 === 1;
+      }
+    }
+    if (!shouldLog || !CODEX_EVENT_LOGS) return;
+    logDebugEvent('debug', 'codex-index', 'turn-event', {
+      projectId,
+      seq: codexTurnEventCount,
+      ...event
+    });
+  };
+
+  updateCodexIndexLiveState({
+    active: true,
+    projectId,
+    startedAt: codexStart,
+    phase: 'prepare',
+    phaseStartedAt: codexStart,
+    eventCount: 0,
+    lastEventAt: codexStart,
+    lastEventType: '',
+    lastError: ''
+  });
+  logDebugEvent('info', 'codex-index', 'start', {
+    projectId,
+    model,
+    repositoryUrl: repository.url || '',
+    componentGuide: {
+      available: Boolean(componentGuideText),
+      hash: componentGuideState.hash || '',
+      bytes: componentGuideState.bytes || 0
+    },
+    componentGuideAttached: true,
+    threadId: repository.codexIndexThreadId || '',
+    reason: String(job?.reason || '').trim()
+  });
 
   try {
+    setCodexIndexPhase(projectId, 'set-status-generating', {
+      clonePath,
+      threadId: repository.codexIndexThreadId || ''
+    });
     repository = await patchProjectRepository(projectId, (current) => ({
       ...current,
       indexStatus: 'generating',
@@ -2812,21 +3589,63 @@ async function processCodexIndexJob(job) {
       indexLastError: '',
       lastError: ''
     })) || repository;
+    setCodexIndexPhase(projectId, 'codex-turn', {
+      model,
+      repositoryUrl: repository.url || '',
+      componentGuideAvailable: Boolean(componentGuideText)
+    });
     const codex = await runRepositoryCodexIndexTurn({
       apiKey,
       model,
       workingDirectory: clonePath,
       threadId: repository.codexIndexThreadId || '',
       projectName: meta?.name || 'Untitled Project',
-      repositoryUrl: repository.url || ''
+      repositoryUrl: repository.url || '',
+      componentGuideText,
+      onEvent: onCodexTurnEvent
+    });
+    setCodexIndexPhase(projectId, 'parse-guide', {
+      codexEventCount: codexTurnEventCount,
+      threadId: codex?.threadId || repository.codexIndexThreadId || ''
     });
     const guide = codex?.guide && typeof codex.guide === 'object'
       ? codex.guide
       : { overview: 'No Codex guide output was produced.' };
+
+    setCodexIndexPhase(projectId, 'write-guide-doc');
     const markdown = buildGuideMarkdownDocument(guide, repository);
     const artifacts = await writeRepositoryGuideArtifacts(projectId, markdown);
-    const boardSpecs = buildGuideBoardsFromCodexGuide(guide, repository);
-    const boardIds = await upsertGuideBoards(projectId, boardSpecs);
+
+    setCodexIndexPhase(projectId, 'build-guide-boards');
+    const boardSpecs = await buildGuideBoardsFromCodexGuide(guide, repository, { clonePath });
+    logDebugEvent('info', 'codex-index', 'boards-built', {
+      projectId,
+      boardSpecCount: boardSpecs.length,
+      boards: boardSpecs.slice(0, 12).map((entry) => ({
+        name: String(entry?.name || '').trim(),
+        nodeCount: Number(entry?.payload?.nodes?.length || 0),
+        edgeCount: Number(entry?.payload?.edges?.length || 0)
+      }))
+    });
+    if (!boardSpecs.length) {
+      throw new Error('Codex indexing returned no dynamic boards.');
+    }
+
+    setCodexIndexPhase(projectId, 'upsert-guide-boards', { boardSpecCount: boardSpecs.length });
+    const boardResult = await upsertGuideBoards(projectId, boardSpecs, { runTs: nowTs() });
+    const boardIds = Array.isArray(boardResult?.activeBoardIds) ? boardResult.activeBoardIds : [];
+    if (!boardIds.length) {
+      throw new Error('Codex indexing completed but no guide boards were created.');
+    }
+    if (Array.isArray(boardResult?.warnings) && boardResult.warnings.length) {
+      logDebugEvent('warn', 'codex-index', 'board-warnings', {
+        projectId,
+        count: boardResult.warnings.length,
+        warnings: boardResult.warnings.slice(0, 50)
+      });
+    }
+
+    setCodexIndexPhase(projectId, 'persist-index-meta', { boardCount: boardIds.length });
     const codexIndexThreadId = String(codex?.threadId || repository.codexIndexThreadId || '').trim() || nanoid(24);
     await patchProjectRepository(projectId, (current) => ({
       ...current,
@@ -2842,6 +3661,30 @@ async function processCodexIndexJob(job) {
       lastError: '',
       codexIndexThreadId
     }));
+
+    updateCodexIndexLiveState({
+      active: false,
+      projectId,
+      phase: 'completed',
+      phaseStartedAt: nowTs(),
+      eventCount: codexTurnEventCount,
+      lastEventAt: nowTs(),
+      lastError: ''
+    });
+    logDebugEvent('info', 'codex-index', 'finish', {
+      projectId,
+      repositoryUrl: repository.url || '',
+      durationMs: nowTs() - codexStart,
+      threadId: codexIndexThreadId,
+      boardCount: boardIds.length,
+      boardCreateCount: Number(boardResult?.createdBoardIds?.length || 0),
+      boardUpdateCount: Number(boardResult?.updatedBoardIds?.length || 0),
+      boardArchiveCount: Number(boardResult?.archivedBoardIds?.length || 0),
+      boardSkipCount: Number(boardResult?.skippedCount || 0),
+      indexDocPath: artifacts.latestPath,
+      indexDocVersion: artifacts.version,
+      codexEventCount: codexTurnEventCount
+    });
     return { ok: true, skipped: false, error: '' };
   } catch (err) {
     const message = trimErrorMessage(err);
@@ -2852,6 +3695,23 @@ async function processCodexIndexJob(job) {
       indexLastError: message || current.indexLastError || 'Codex indexing failed.',
       lastError: message || current.lastError || 'Codex indexing failed.'
     })).catch(() => {});
+    updateCodexIndexLiveState({
+      active: false,
+      projectId,
+      phase: 'failed',
+      phaseStartedAt: nowTs(),
+      eventCount: codexTurnEventCount,
+      lastEventAt: nowTs(),
+      lastError: message
+    });
+    logDebugEvent('error', 'codex-index', 'fail', {
+      projectId,
+      repositoryUrl: repository.url || '',
+      durationMs: nowTs() - codexStart,
+      codexEventCount: codexTurnEventCount,
+      ...codexErrorDebugPayload(err),
+      error: message
+    });
     console.warn('Codex index job failed', { projectId, error: message });
     return { ok: false, skipped: false, error: message };
   }
@@ -2977,6 +3837,58 @@ async function answerRepositoryQuestion(project, question) {
     process.env.ELENWEAVE_OPENAI_DEFAULT_MODEL,
     await resolveAiProviderDefaultModel('openai')
   );
+  const componentGuideText = await getComponentGuideText();
+  if (!String(componentGuideText || '').trim()) {
+    const message = componentGuideState.error || 'Component guide is unavailable.';
+    logDebugEvent('error', 'codex-query', 'missing-component-guide', {
+      projectId: project.id,
+      repositoryUrl: repository.url || '',
+      message,
+      componentGuide: {
+        available: Boolean(componentGuideState.available),
+        hash: componentGuideState.hash || '',
+        bytes: componentGuideState.bytes || 0
+      }
+    });
+    throw new Error('Component guide is unavailable. Codex query is disabled until the guide loads.');
+  }
+  const codexStart = nowTs();
+  let codexTurnEventCount = 0;
+  let codexTurnUpdateCount = 0;
+  const onCodexTurnEvent = (event) => {
+    codexTurnEventCount += 1;
+    const summary = event && typeof event === 'object' ? event : {};
+    const type = String(summary.type || '').trim();
+    const status = String(summary.status || '').trim().toLowerCase();
+    const hasError = type === 'error' || status === 'failed';
+    const isTerminal = status === 'completed' || status === 'failed';
+    codexTurnUpdateCount += 1;
+    const shouldLog = hasError || isTerminal || codexTurnUpdateCount % 3 === 1;
+    if (!shouldLog) return;
+    logDebugEvent(hasError ? 'warn' : 'debug', 'codex-query', 'turn-event', {
+      projectId: project.id,
+      repositoryUrl: repository.url || '',
+      seq: codexTurnEventCount,
+      type,
+      status,
+      message: truncateDebugText(summary.message || summary.reason || summary.itemType || '', 500),
+      eventCount: Number(summary.eventCount || 0),
+      toolName: summary.toolName || '',
+      exitCode: summary.exitCode
+    });
+  };
+  logDebugEvent('info', 'codex-query', 'start', {
+    projectId: project.id,
+    repositoryUrl: repository.url || '',
+    model,
+    question: truncateDebugText(question, 500),
+    componentGuide: {
+      available: Boolean(componentGuideText),
+      hash: componentGuideState.hash || '',
+      bytes: componentGuideState.bytes || 0
+    },
+    threadId: repository.codexThreadId || ''
+  });
 
   let codexResult = null;
   try {
@@ -2987,9 +3899,18 @@ async function answerRepositoryQuestion(project, question) {
       threadId: repository.codexThreadId || '',
       projectName: project?.name || 'Untitled Project',
       repositoryUrl: repository.url || '',
-      question
+      question,
+      componentGuideText,
+      onEvent: onCodexTurnEvent
     });
   } catch (err) {
+    logDebugEvent('error', 'codex-query', 'fail', {
+      projectId: project.id,
+      repositoryUrl: repository.url || '',
+      durationMs: nowTs() - codexStart,
+      error: trimErrorMessage(err),
+      codexEventCount: codexTurnEventCount
+    });
     throw new Error(`Codex SDK query failed: ${trimErrorMessage(err) || 'unknown error'}`);
   }
 
@@ -3020,6 +3941,15 @@ async function answerRepositoryQuestion(project, question) {
     lastIndexedAt: nowTs(),
     lastError: ''
   }));
+  logDebugEvent('info', 'codex-query', 'finish', {
+    projectId: project.id,
+    repositoryUrl: repository.url || '',
+    durationMs: nowTs() - codexStart,
+    citations: citations.length,
+    threadId: nextRepo?.codexThreadId || threadId,
+    answerPreview: truncateDebugText(answer, 500),
+    codexEventCount: codexTurnEventCount
+  });
   return {
     answer,
     citations,
@@ -3064,6 +3994,9 @@ async function getRepositoryHealthDiagnostics(project) {
   }
   if (repository.status !== 'ready') {
     issues.push(`Repository status is "${repository.status || 'pending'}".`);
+  }
+  if (!componentGuideState.available) {
+    issues.push(componentGuideState.error || 'Component guide is unavailable.');
   }
   if (repository.indexStatus === 'error') {
     issues.push(repository.indexLastError || 'Repository index status is "error".');
@@ -3113,6 +4046,7 @@ async function getRepositoryHealthDiagnostics(project) {
     },
     codex,
     codexIndex,
+    componentGuide: snapshotComponentGuideState(),
     issues
   };
 }
@@ -3713,6 +4647,33 @@ async function handleApi(req, res, url) {
       return;
     }
     sendJson(res, 200, { jobs: snapshotJobDebugState() });
+    return;
+  }
+
+  if (req.method === 'GET' && url.pathname === '/api/debug/logs') {
+    if (!IS_SERVER_RUNTIME) {
+      sendJson(res, 404, { error: 'ApiDisabled', message: 'API routes are disabled in client runtime mode.' });
+      return;
+    }
+    const limitRaw = Number.parseInt(String(url.searchParams.get('limit') || '200'), 10);
+    const sinceRaw = Number.parseInt(String(url.searchParams.get('since') || '0'), 10);
+    const filters = {
+      limit: Number.isFinite(limitRaw) ? Math.max(1, Math.min(2000, limitRaw)) : 200,
+      since: Number.isFinite(sinceRaw) && sinceRaw > 0 ? sinceRaw : 0,
+      scope: String(url.searchParams.get('scope') || '').trim().toLowerCase(),
+      level: String(url.searchParams.get('level') || '').trim().toLowerCase(),
+      projectId: String(url.searchParams.get('projectId') || '').trim()
+    };
+    const logs = await queryDebugLogs(filters);
+    const latestTs = logs.length ? Number(logs[logs.length - 1]?.ts || 0) : 0;
+    sendJson(res, 200, {
+      logs,
+      latestTs,
+      filters,
+      source: DEBUG_LOGS ? 'jsonl-or-memory' : 'memory',
+      fileEnabled: DEBUG_LOGS,
+      filePath: DEBUG_LOG_FILE
+    });
     return;
   }
 
@@ -4620,6 +5581,7 @@ async function start() {
   let seedResult = { reason: 'runtime-client' };
   if (IS_SERVER_RUNTIME) {
     await ensureStore();
+    await refreshComponentGuideState(true);
     seedResult = await applySeedBootstrap();
     initSearchDb();
     if (isSearchIndexEmpty()) {
@@ -4649,6 +5611,10 @@ async function start() {
     console.log(`Runtime mode: ${RUNTIME_STORAGE_MODE}`);
     if (IS_SERVER_RUNTIME) {
       console.log(`Data root: ${DATA_ROOT}`);
+      console.log(`Component guide: ${componentGuideState.available ? 'loaded' : 'missing'} (${componentGuideState.path})`);
+      if (DEBUG_LOGS) {
+        console.log(`Debug logs: enabled (${DEBUG_LOG_FILE})`);
+      }
       if (seedResult?.applied) {
         console.log(
           `Seed applied (${seedResult.sourceType}) from ${seedResult.sourcePath}`

@@ -2033,6 +2033,10 @@ html[data-theme="light"] .repo-message {
     z-index: 22;
 }
 
+.project-manage-backdrop {
+    z-index: 22;
+}
+
 .project-create-modal {
     border-color: color-mix(in oklab, var(--app-border) 48%, rgba(255, 255, 255, 0.36));
     background:
@@ -2052,7 +2056,31 @@ html[data-theme="light"] .repo-message {
     -webkit-backdrop-filter: blur(16px) saturate(128%);
 }
 
+.project-manage-modal {
+    width: min(760px, 100%);
+    border-color: color-mix(in oklab, var(--app-border) 48%, rgba(255, 255, 255, 0.36));
+    background:
+        linear-gradient(
+            165deg,
+            color-mix(in oklab, rgba(255, 255, 255, 0.2) 30%, transparent) 0%,
+            color-mix(in oklab, var(--app-panel) 28%, transparent) 40%,
+            color-mix(in oklab, var(--app-panel) 42%, transparent) 100%
+        ),
+        color-mix(in oklab, var(--app-panel) 54%, transparent);
+    box-shadow:
+        inset 0 1px 0 rgba(255, 255, 255, 0.24),
+        inset 0 -1px 0 rgba(0, 0, 0, 0.25),
+        0 24px 44px rgba(0, 0, 0, 0.34),
+        0 0 0 1px rgba(255, 255, 255, 0.08);
+    backdrop-filter: blur(16px) saturate(128%);
+    -webkit-backdrop-filter: blur(16px) saturate(128%);
+}
+
 .project-create-body {
+    gap: 12px;
+}
+
+.project-manage-body {
     gap: 12px;
 }
 
@@ -2080,6 +2108,89 @@ html[data-theme="light"] .repo-message {
     color: var(--app-muted);
 }
 
+.project-manage-meta {
+    font-size: 0.68rem;
+    color: var(--app-muted);
+    letter-spacing: 0.03em;
+}
+
+.project-manage-repo {
+    border: 1px solid color-mix(in oklab, var(--app-border) 60%, rgba(255, 255, 255, 0.18));
+    border-radius: 12px;
+    padding: 10px;
+    display: grid;
+    gap: 8px;
+    background: color-mix(in oklab, var(--app-panel) 78%, transparent);
+}
+
+.project-manage-repo-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.project-manage-repo-title {
+    font-size: 0.66rem;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--app-muted);
+}
+
+.project-manage-repo-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.project-manage-repo-actions .btn {
+    min-width: 108px;
+    font-size: 0.66rem;
+    letter-spacing: 0.08em;
+}
+
+.project-manage-repo-status {
+    font-size: 0.72rem;
+    color: var(--app-text);
+    line-height: 1.4;
+}
+
+.project-manage-repo-diagnostics {
+    margin: 0;
+    padding: 8px;
+    border-radius: 10px;
+    border: 1px solid color-mix(in oklab, var(--app-border) 62%, rgba(255, 255, 255, 0.14));
+    background: color-mix(in oklab, var(--app-panel) 84%, transparent);
+    color: var(--app-muted);
+    font-size: 0.67rem;
+    line-height: 1.4;
+    white-space: pre-wrap;
+    max-height: 144px;
+    overflow: auto;
+}
+
+.project-manage-status {
+    min-height: 1.3em;
+    font-size: 0.68rem;
+    color: var(--app-muted);
+}
+
+@media (max-width: 720px) {
+    .project-manage-repo-head {
+        flex-direction: column;
+        align-items: stretch;
+    }
+
+    .project-manage-repo-actions {
+        width: 100%;
+    }
+
+    .project-manage-repo-actions .btn {
+        flex: 1 1 0;
+        min-width: 0;
+    }
+}
+
 html[data-theme="light"] .project-create-modal {
     border-color: color-mix(in oklab, var(--app-border) 56%, rgba(255, 255, 255, 0.82));
     background:
@@ -2095,6 +2206,34 @@ html[data-theme="light"] .project-create-modal {
         inset 0 -1px 0 rgba(22, 34, 48, 0.08),
         0 20px 36px rgba(22, 34, 48, 0.16),
         0 0 0 1px rgba(255, 255, 255, 0.42);
+}
+
+html[data-theme="light"] .project-manage-modal {
+    border-color: color-mix(in oklab, var(--app-border) 56%, rgba(255, 255, 255, 0.82));
+    background:
+        linear-gradient(
+            165deg,
+            rgba(255, 255, 255, 0.76) 0%,
+            rgba(255, 255, 255, 0.52) 34%,
+            rgba(230, 240, 248, 0.42) 100%
+        ),
+        rgba(255, 255, 255, 0.24);
+    box-shadow:
+        inset 0 1px 0 rgba(255, 255, 255, 0.88),
+        inset 0 -1px 0 rgba(22, 34, 48, 0.08),
+        0 20px 36px rgba(22, 34, 48, 0.16),
+        0 0 0 1px rgba(255, 255, 255, 0.42);
+}
+
+html[data-theme="light"] .project-manage-repo {
+    border-color: color-mix(in oklab, var(--app-border) 62%, rgba(255, 255, 255, 0.82));
+    background: rgba(255, 255, 255, 0.62);
+}
+
+html[data-theme="light"] .project-manage-repo-diagnostics {
+    border-color: color-mix(in oklab, var(--app-border) 66%, rgba(255, 255, 255, 0.85));
+    background: rgba(255, 255, 255, 0.74);
+    color: #334050;
 }
 
 html[data-theme="light"] .search-modal::before {
@@ -2442,6 +2581,80 @@ html[data-theme="light"] .status {
     max-height: 252px;
 }
 
+.codex-diag {
+    position: absolute;
+    right: 16px;
+    bottom: 96px;
+    z-index: 9;
+    width: min(420px, calc(100% - 32px));
+    max-height: min(360px, calc(100% - 130px));
+    border-radius: 14px;
+    border: 1px solid color-mix(in oklab, var(--app-border) 58%, rgba(255, 255, 255, 0.2));
+    background:
+        linear-gradient(
+            158deg,
+            color-mix(in oklab, rgba(255, 255, 255, 0.16) 36%, transparent) 0%,
+            color-mix(in oklab, var(--app-panel) 24%, transparent) 42%,
+            color-mix(in oklab, var(--app-panel) 44%, transparent) 100%
+        ),
+        color-mix(in oklab, var(--app-panel) 52%, transparent);
+    box-shadow:
+        inset 0 1px 0 rgba(255, 255, 255, 0.2),
+        inset 0 -1px 0 rgba(0, 0, 0, 0.24),
+        0 14px 26px rgba(0, 0, 0, 0.34);
+    backdrop-filter: blur(10px) saturate(120%);
+    -webkit-backdrop-filter: blur(10px) saturate(120%);
+    padding: 10px 10px 8px;
+    display: grid;
+    gap: 8px;
+}
+
+.codex-diag[hidden] {
+    display: none;
+}
+
+.codex-diag__header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.codex-diag__title {
+    font-size: 0.68rem;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    color: var(--app-accent);
+}
+
+.codex-diag__close {
+    min-height: 28px;
+    padding: 4px 8px;
+    font-size: 0.62rem;
+    letter-spacing: 0.1em;
+}
+
+.codex-diag__meta {
+    font-size: 0.62rem;
+    color: var(--app-muted);
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+}
+
+.codex-diag__body {
+    margin: 0;
+    border-radius: 10px;
+    border: 1px solid color-mix(in oklab, var(--app-border) 62%, rgba(255, 255, 255, 0.12));
+    background: color-mix(in oklab, var(--app-panel) 84%, transparent);
+    padding: 8px 10px;
+    font-size: 0.63rem;
+    line-height: 1.45;
+    color: var(--app-text);
+    white-space: pre-wrap;
+    overflow: auto;
+    max-height: 252px;
+}
+
 html[data-theme="light"] .job-monitor {
     border-color: color-mix(in oklab, var(--app-border) 60%, rgba(255, 255, 255, 0.76));
     background:
@@ -2459,6 +2672,27 @@ html[data-theme="light"] .job-monitor {
 }
 
 html[data-theme="light"] .job-monitor__body {
+    background: rgba(255, 255, 255, 0.88);
+    border-color: color-mix(in oklab, var(--app-border) 58%, rgba(255, 255, 255, 0.8));
+}
+
+html[data-theme="light"] .codex-diag {
+    border-color: color-mix(in oklab, var(--app-border) 60%, rgba(255, 255, 255, 0.76));
+    background:
+        linear-gradient(
+            158deg,
+            rgba(255, 255, 255, 0.72) 0%,
+            rgba(255, 255, 255, 0.5) 42%,
+            rgba(228, 239, 248, 0.4) 100%
+        ),
+        rgba(255, 255, 255, 0.24);
+    box-shadow:
+        inset 0 1px 0 rgba(255, 255, 255, 0.88),
+        inset 0 -1px 0 rgba(18, 24, 38, 0.08),
+        0 14px 24px rgba(18, 24, 38, 0.16);
+}
+
+html[data-theme="light"] .codex-diag__body {
     background: rgba(255, 255, 255, 0.88);
     border-color: color-mix(in oklab, var(--app-border) 58%, rgba(255, 255, 255, 0.8));
 }
@@ -3056,6 +3290,27 @@ html[data-theme="light"] .input-bar.is-ai-busy {
     z-index: 1;
 }
 
+.ew-html-preview-drag-rail {
+    position: absolute;
+    top: 10px;
+    left: 10px;
+    right: 10px;
+    height: 12px;
+    border-radius: 8px;
+    cursor: grab;
+    pointer-events: auto;
+    z-index: 4;
+    background: linear-gradient(
+        180deg,
+        color-mix(in oklab, var(--app-border) 38%, transparent),
+        color-mix(in oklab, var(--app-border) 14%, transparent)
+    );
+}
+
+.ew-html-preview-drag-rail:active {
+    cursor: grabbing;
+}
+
 .ew-html-preview-edge {
     position: absolute;
     background: rgba(0, 0, 0, 0.001);
@@ -3496,6 +3751,14 @@ html[data-theme="light"] .app-panel .settings-panel .btn.ghost {
         width: auto;
         max-height: min(300px, calc(100% - 120px));
     }
+
+    .codex-diag {
+        left: 10px;
+        right: 10px;
+        bottom: 88px;
+        width: auto;
+        max-height: min(300px, calc(100% - 120px));
+    }
 }
 
 /* Right component panel + AI-only composer overrides */
@@ -3849,9 +4112,44 @@ html[data-theme="light"] .component-panel {
 
 .ai-composer {
     display: grid;
-    grid-template-columns: 1fr auto;
+    grid-template-columns: 1fr;
     gap: 10px;
-    align-items: end;
+    align-items: stretch;
+}
+
+.composer-mode-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin-right: auto;
+}
+
+.composer-mode-btn {
+    min-width: 74px;
+    height: 30px;
+    font-size: 0.68rem;
+    letter-spacing: 0.1em;
+}
+
+.composer-mode-btn.is-active {
+    border-color: color-mix(in oklab, var(--app-accent) 65%, var(--app-border));
+    background: color-mix(in oklab, var(--app-accent) 24%, var(--app-panel));
+    color: var(--app-text);
+}
+
+.composer-diag-toggle {
+    min-width: 116px;
+    height: 30px;
+    font-size: 0.64rem;
+    letter-spacing: 0.1em;
+}
+
+.composer-mode-hint {
+    min-height: 1.2em;
+    font-size: 0.62rem;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--app-muted);
 }
 
 #aiPromptInput {
@@ -3872,6 +4170,7 @@ html[data-theme="light"] .component-panel {
     display: flex;
     align-items: center;
     gap: 8px;
+    flex-wrap: wrap;
 }
 
 .ai-composer-actions #sendBtn {
@@ -3930,8 +4229,20 @@ html[data-theme="light"] .component-panel {
     }
 
     .ai-composer {
-        grid-template-columns: 1fr;
         align-items: stretch;
+    }
+
+    .composer-mode-group {
+        width: auto;
+        margin-right: 0;
+    }
+
+    .composer-mode-btn {
+        min-width: 62px;
+    }
+
+    .composer-diag-toggle {
+        min-width: 102px;
     }
 
     .ai-composer-actions {

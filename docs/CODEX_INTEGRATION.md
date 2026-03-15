@@ -83,8 +83,9 @@ Each query is turned into a repository-scoped prompt that includes:
 - repository URL
 - user question
 - instruction to answer only from local checkout files
+- full content of `server/component-guide.md` (or env override path) so node/component constraints are always in context
 
-Initial indexing uses a separate prompt that instructs Codex to deeply analyze:
+Initial indexing uses a separate forensic prompt that instructs Codex to deeply analyze:
 
 - architecture and module boundaries
 - runtime/data flow
@@ -92,13 +93,20 @@ Initial indexing uses a separate prompt that instructs Codex to deeply analyze:
 - API contracts
 - operational risks
 - concrete next actions
+- component/node guidance from `component-guide.md` for rich board composition
+- dynamic board strategy (Codex chooses board names/content/structure per repository)
 
 ### Structured output contract
 
-Codex is run with an output schema requiring:
+Codex is run with structured output schemas:
 
 - `answer: string`
 - `citations: [{ file, line?, snippet? }]`
+- indexing adds deep-dive fields plus `boards[]` where each board includes:
+  - `boardKey` (stable identity)
+  - `name`, `objective`
+  - `nodes[]`, `edges[]`
+  - board-level `citations[]`
 
 Adapter post-processing:
 
@@ -107,6 +115,7 @@ Adapter post-processing:
 - deduplicates citations
 - caps citations to 16 entries
 - caps snippet length to 320 chars
+- normalizes dynamic board payloads and applies safety limits
 
 ### Thread continuity
 
@@ -123,6 +132,26 @@ If no thread id exists:
 - adapter starts a new thread
 
 Returned thread id is persisted back to project repository metadata.
+
+### Live event stream (indexing)
+
+Repository indexing uses Codex SDK streamed turns (`runStreamed`) and emits intermediate events into debug logs in real time.  
+You can tail these through:
+
+- `GET /api/debug/logs?scope=codex-index&projectId=<id>`
+
+This includes phases like:
+
+- `set-status-generating`
+- `codex-turn`
+- `parse-guide`
+- `write-guide-doc`
+- `build-guide-boards`
+- `upsert-guide-boards`
+- `persist-index-meta`
+- `board-upsert`
+- `board-archive-stale`
+- `board-warnings`
 
 ### Runtime diagnostics
 
@@ -148,7 +177,8 @@ The Codex indexing worker writes:
 
 - versioned docs under `<project>/repository/guide-<timestamp>.md`
 - latest doc at `<project>/repository/guide.md`
-- guide boards (project scoped)
+- guide boards (project scoped), dynamically selected by Codex
+- stale prior generated boards are archived (not deleted) when absent from latest run
 
 ## Query path behavior (`server/index.js`)
 
@@ -251,6 +281,20 @@ These are read in `server/codex_client.js` and mapped into Codex thread options.
   - truthy: `1`, `true`, `yes`, `on`
   - default: disabled
 
+- `ELENWEAVE_COMPONENT_GUIDE_PATH`
+  - optional override for component guide file path injected into Codex prompts
+  - default: `server/component-guide.md`
+  - indexing requires component guide content; index run fails if unavailable
+
+- `ELENWEAVE_DEBUG_LOGS`
+- `ELENWEAVE_DEBUG_LOG_FILE`
+- `ELENWEAVE_DEBUG_LOG_PREVIEW_CHARS`
+- `ELENWEAVE_DEBUG_LOG_MAX_FILE_MB`
+- `ELENWEAVE_DEBUG_LOG_MAX_FILES`
+- `ELENWEAVE_CODEX_EVENT_LOGS`
+  - enable/disable streamed Codex event entries in debug logs
+  - default: enabled
+
 Invalid values are normalized to defaults.
 
 ### 3) Config file lookup (for `openaiApiKey` / `openaiModel`)
@@ -334,6 +378,8 @@ Use these to see whether work is queued, running, or failing.
 - Global worker snapshot:
 - `GET /api/debug/jobs`
   - returns repository sync worker, codex-index worker, and search-index worker state, queue entries, and last run status.
+- `GET /api/debug/logs`
+  - returns structured debug log tail; supports `limit`, `scope`, `projectId`, `level`, `since`.
 
 - Verbose server logs:
   - set `ELENWEAVE_DEBUG_JOBS=1`

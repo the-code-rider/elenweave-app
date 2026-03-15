@@ -99,6 +99,14 @@ const els = {
   aiMediaInput: document.getElementById('aiMediaInput'),
   aiUploadBtn: document.getElementById('aiUploadBtn'),
   aiUploadChip: document.getElementById('aiUploadChip'),
+  composerModeAi: document.getElementById('composerModeAi'),
+  composerModeCodex: document.getElementById('composerModeCodex'),
+  composerModeHint: document.getElementById('composerModeHint'),
+  codexDiagToggle: document.getElementById('codexDiagToggle'),
+  codexDiagPanel: document.getElementById('codexDiagPanel'),
+  codexDiagClose: document.getElementById('codexDiagClose'),
+  codexDiagMeta: document.getElementById('codexDiagMeta'),
+  codexDiagBody: document.getElementById('codexDiagBody'),
   inputFields: document.getElementById('inputFields'),
   nodeFields: document.getElementById('nodeFields'),
   metaGroup: document.getElementById('metaGroup'),
@@ -143,6 +151,18 @@ const els = {
   projectCreateRepoUrl: document.getElementById('projectCreateRepoUrl'),
   projectCreateBoards: document.getElementById('projectCreateBoards'),
   projectCreateStatus: document.getElementById('projectCreateStatus'),
+  projectManageModal: document.getElementById('projectManageModal'),
+  projectManageForm: document.getElementById('projectManageForm'),
+  projectManageClose: document.getElementById('projectManageClose'),
+  projectManageCancel: document.getElementById('projectManageCancel'),
+  projectManageSave: document.getElementById('projectManageSave'),
+  projectManageName: document.getElementById('projectManageName'),
+  projectManageMeta: document.getElementById('projectManageMeta'),
+  projectManageRepoStatus: document.getElementById('projectManageRepoStatus'),
+  projectManageRepoDiagnostics: document.getElementById('projectManageRepoDiagnostics'),
+  projectManageStatus: document.getElementById('projectManageStatus'),
+  projectManageCheckStatus: document.getElementById('projectManageCheckStatus'),
+  projectManageResync: document.getElementById('projectManageResync'),
   btnRealtime: document.getElementById('btnRealtime'),
   desktopSettingsGroup: document.getElementById('desktopSettingsGroup'),
   desktopRuntimeInfo: document.getElementById('desktopRuntimeInfo'),
@@ -185,6 +205,8 @@ const AI_DEFAULT_MODELS = {
 };
 const AI_TRANSCRIBE_MODEL = 'whisper-1';
 const AI_ACTIONS_VERSION = 'ew-actions/v1';
+const COMPOSER_MODE_AI = 'ai';
+const COMPOSER_MODE_CODEX = 'codex';
 const AI_HISTORY_KEY = 'aiHistory';
 const AI_HISTORY_LIMIT = 4;
 const AI_HISTORY_TEXT_LIMIT = 1200;
@@ -529,6 +551,7 @@ const PROJECT_POLL_INTERVAL_MS = 10000;
 
 const AI_FOLLOW_UP_COMPONENTS = new Set(['TextInput', 'OptionPicker']);
 const NAV_KEYS = new Set(['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Tab']);
+const HTML_PREVIEW_CONTEXT_BRIDGE_TYPE = 'ew-html-preview-contextmenu-v1';
 
 const COMPONENT_CONFIG = [
   {
@@ -948,6 +971,20 @@ let publicCatalogStatus = 'idle';
 let publicCatalogError = '';
 let publicCatalogLoadedAt = 0;
 let projectCreateBusy = false;
+let composerMode = COMPOSER_MODE_AI;
+let codexComposerBusy = false;
+let codexDiagOpen = false;
+let codexDiagBusy = false;
+let codexDiagPollTimer = null;
+let codexDiagProjectId = '';
+let codexDiagLatestTs = 0;
+let codexDiagLogs = [];
+let codexDiagError = '';
+let projectManageModalProjectId = '';
+let projectManageRenameBusy = false;
+let projectManageStatusBusy = false;
+let projectManageResyncBusy = false;
+let projectManagePollTimer = null;
 let repoAssistantBusy = false;
 let repoAssistantPollTimer = null;
 let repoAssistantHealthBusy = false;
@@ -958,6 +995,11 @@ let jobMonitorPollTimer = null;
 let jobMonitorBusy = false;
 let jobMonitorSnapshot = null;
 let jobMonitorError = '';
+let jobMonitorLogs = [];
+let jobMonitorLogsLatestTs = 0;
+let jobMonitorCodexTraceLogs = [];
+let jobMonitorCodexTraceLatestTs = 0;
+let jobMonitorCodexTraceProjectId = '';
 
 view.registerComponent('OptionPicker', { render: OptionPicker });
 view.registerComponent('TextInput', { render: TextInput });
@@ -1018,7 +1060,7 @@ els.btnNewProject?.addEventListener('click', () => {
 });
 
 els.btnRenameProject?.addEventListener('click', () => {
-  startProjectEdit();
+  setProjectManageModalOpen(true);
 });
 
 els.projectSelect?.addEventListener('change', (event) => {
@@ -1030,7 +1072,7 @@ els.projectSelect?.addEventListener('change', (event) => {
 });
 
 els.projectSelect?.addEventListener('dblclick', () => {
-  startProjectEdit();
+  setProjectManageModalOpen(true);
 });
 
 els.btnLink.addEventListener('click', () => {
@@ -1060,7 +1102,6 @@ els.btnShareLink?.addEventListener('click', () => {
   void copyAppLink();
 });
 els.btnSearch?.addEventListener('click', () => setSearchPanelOpen(true));
-els.btnRepoAssistant?.addEventListener('click', () => setRepoAssistantOpen(true));
 els.btnJobMonitor?.addEventListener('click', () => setJobMonitorOpen(!jobMonitorOpen));
 els.jobMonitorClose?.addEventListener('click', () => setJobMonitorOpen(false));
 els.deleteBoardClose?.addEventListener('click', () => setDeleteBoardModalOpen(false));
@@ -1122,6 +1163,23 @@ els.projectCreateForm?.addEventListener('submit', (event) => {
   event.preventDefault();
   void submitProjectCreateForm();
 });
+els.projectManageClose?.addEventListener('click', () => setProjectManageModalOpen(false));
+els.projectManageCancel?.addEventListener('click', () => setProjectManageModalOpen(false));
+els.projectManageModal?.addEventListener('click', (event) => {
+  if (event.target === els.projectManageModal) {
+    setProjectManageModalOpen(false);
+  }
+});
+els.projectManageForm?.addEventListener('submit', (event) => {
+  event.preventDefault();
+  void submitProjectManageForm();
+});
+els.projectManageCheckStatus?.addEventListener('click', () => {
+  void handleProjectManageStatusCheck();
+});
+els.projectManageResync?.addEventListener('click', () => {
+  void handleProjectManageResync();
+});
 els.downloadSearch?.addEventListener('input', (event) => {
   const target = event.target;
   if (!(target instanceof HTMLInputElement)) return;
@@ -1172,11 +1230,24 @@ els.componentPanelBack?.addEventListener('click', () => {
 els.componentSendBtn?.addEventListener('click', () => {
   void handleSend();
 });
+els.composerModeAi?.addEventListener('click', () => {
+  setComposerMode(COMPOSER_MODE_AI);
+});
+els.composerModeCodex?.addEventListener('click', () => {
+  setComposerMode(COMPOSER_MODE_CODEX);
+});
+els.codexDiagToggle?.addEventListener('click', () => {
+  setCodexDiagnosticsOpen(!codexDiagOpen);
+});
+els.codexDiagClose?.addEventListener('click', () => {
+  setCodexDiagnosticsOpen(false);
+});
 els.sendBtn?.addEventListener('click', () => {
-  void handleAiSendFromComposer();
+  void handleComposerSend();
 });
 els.recordBtn?.addEventListener('click', () => toggleRecording());
 els.aiUploadBtn?.addEventListener('click', () => {
+  if (composerMode === COMPOSER_MODE_CODEX) return;
   els.aiMediaInput?.click();
 });
 els.aiMediaInput?.addEventListener('change', () => {
@@ -1190,8 +1261,8 @@ els.aiPromptInput?.addEventListener('keydown', (event) => {
   if (event.key !== 'Enter') return;
   if (!event.metaKey && !event.ctrlKey) return;
   event.preventDefault();
-  if (!hasAiInput()) return;
-  void handleAiSendFromComposer();
+  if (!hasComposerInput()) return;
+  void handleComposerSend();
 });
 if (els.edgeLabelBtn) {
   els.edgeLabelBtn.addEventListener('click', () => applyEdgeLabel());
@@ -1287,6 +1358,10 @@ window.addEventListener('keydown', (event) => {
 });
 window.addEventListener('keydown', (event) => {
   if (event.key !== 'Escape') return;
+  setCodexDiagnosticsOpen(false);
+});
+window.addEventListener('keydown', (event) => {
+  if (event.key !== 'Escape') return;
   setDeleteBoardModalOpen(false);
 });
 window.addEventListener('keydown', (event) => {
@@ -1300,6 +1375,10 @@ window.addEventListener('keydown', (event) => {
 window.addEventListener('keydown', (event) => {
   if (event.key !== 'Escape') return;
   setProjectCreateModalOpen(false);
+});
+window.addEventListener('keydown', (event) => {
+  if (event.key !== 'Escape') return;
+  setProjectManageModalOpen(false);
 });
 window.addEventListener('keydown', (event) => {
   if (event.key !== 'Escape') return;
@@ -1317,6 +1396,7 @@ window.addEventListener('keydown', (event) => {
 window.addEventListener('resize', () => {
   scheduleComponentPanelTogglePosition();
 });
+window.addEventListener('message', handleHtmlPreviewContextBridge);
 document.addEventListener('pointerdown', (event) => {
   const target = event.target instanceof Element ? event.target : null;
   if (!isNodeContextMenuTarget(target)) {
@@ -1648,6 +1728,286 @@ async function handleAiSendFromComposer() {
   } finally {
     if (didSetPending) setAiRequestState(false);
   }
+}
+
+function formatCodexDiagTimestamp(value) {
+  const ts = Number(value || 0);
+  if (!Number.isFinite(ts) || ts <= 0) return '--:--:--';
+  const date = new Date(ts);
+  if (Number.isNaN(date.getTime())) return '--:--:--';
+  return date.toLocaleTimeString();
+}
+
+function formatCodexDiagLogLine(entry) {
+  const item = entry && typeof entry === 'object' ? entry : {};
+  const time = formatCodexDiagTimestamp(item.ts);
+  const level = String(item.level || 'info').toUpperCase();
+  const event = String(item.event || 'event').trim();
+  const details = item.details && typeof item.details === 'object' ? item.details : {};
+  const type = String(details.type || '').trim();
+  const status = String(details.status || '').trim();
+  const message = String(details.message || details.error || '').trim();
+  const parts = [`${time}`, level, event];
+  if (type) parts.push(`type=${type}`);
+  if (status) parts.push(`status=${status}`);
+  if (message) parts.push(`message=${message}`);
+  return parts.join(' | ');
+}
+
+function renderCodexDiagnosticsPanel() {
+  if (!els.codexDiagPanel) return;
+  els.codexDiagPanel.hidden = !codexDiagOpen;
+  if (els.codexDiagMeta) {
+    if (!codexDiagOpen) {
+      els.codexDiagMeta.textContent = 'Waiting for Codex activity...';
+    } else if (codexComposerBusy) {
+      els.codexDiagMeta.textContent = 'Codex query running (live updates every 1s)';
+    } else if (codexDiagError) {
+      els.codexDiagMeta.textContent = `Diagnostics error: ${codexDiagError}`;
+    } else {
+      const total = codexDiagLogs.length;
+      els.codexDiagMeta.textContent = total
+        ? `Trace events: ${total} | last ${formatCodexDiagTimestamp(codexDiagLatestTs)}`
+        : 'No Codex trace events yet.';
+    }
+  }
+  if (els.codexDiagBody) {
+    const lines = codexDiagLogs.map((entry) => formatCodexDiagLogLine(entry));
+    els.codexDiagBody.textContent = lines.length ? lines.join('\n') : '-';
+    if (codexDiagOpen) {
+      els.codexDiagBody.scrollTop = els.codexDiagBody.scrollHeight;
+    }
+  }
+  if (els.codexDiagToggle) {
+    els.codexDiagToggle.textContent = codexDiagOpen ? 'Hide Diagnostics' : 'Diagnostics';
+    els.codexDiagToggle.setAttribute('aria-pressed', codexDiagOpen ? 'true' : 'false');
+  }
+}
+
+function stopCodexDiagnosticsPolling() {
+  if (codexDiagPollTimer) {
+    window.clearInterval(codexDiagPollTimer);
+    codexDiagPollTimer = null;
+  }
+}
+
+async function refreshCodexDiagnosticsPanel() {
+  if (!codexDiagOpen || codexDiagBusy) return;
+  if (!IS_SERVER_MODE || forceClientMode) return;
+  const projectId = String(codexDiagProjectId || activeProjectId || '').trim();
+  if (!projectId) return;
+  codexDiagBusy = true;
+  try {
+    const url = new URL('/api/debug/logs', window.location.origin);
+    url.searchParams.set('limit', '120');
+    url.searchParams.set('scope', 'codex-query');
+    url.searchParams.set('since', String(codexDiagLatestTs || 0));
+    url.searchParams.set('projectId', projectId);
+    const payload = await apiFetch(`${url.pathname}${url.search}`);
+    const logs = Array.isArray(payload?.logs) ? payload.logs : [];
+    if (logs.length) {
+      codexDiagLogs = [...codexDiagLogs, ...logs].slice(-320);
+    }
+    const latestTs = Number(payload?.latestTs || 0);
+    if (Number.isFinite(latestTs) && latestTs > 0) {
+      codexDiagLatestTs = Math.max(codexDiagLatestTs, latestTs);
+    }
+    codexDiagError = '';
+  } catch (err) {
+    codexDiagError = String(err?.message || 'Codex diagnostics poll failed.').trim();
+  } finally {
+    codexDiagBusy = false;
+    renderCodexDiagnosticsPanel();
+  }
+}
+
+function startCodexDiagnosticsPolling() {
+  stopCodexDiagnosticsPolling();
+  if (!codexDiagOpen) return;
+  if (!IS_SERVER_MODE || forceClientMode) return;
+  codexDiagPollTimer = window.setInterval(() => {
+    void refreshCodexDiagnosticsPanel();
+  }, 1000);
+}
+
+function setCodexDiagnosticsOpen(open) {
+  codexDiagOpen = Boolean(open);
+  if (!codexDiagOpen) {
+    stopCodexDiagnosticsPolling();
+  } else {
+    startCodexDiagnosticsPolling();
+    void refreshCodexDiagnosticsPanel();
+  }
+  renderCodexDiagnosticsPanel();
+}
+
+function resetCodexDiagnosticsTrace(projectId = activeProjectId) {
+  codexDiagProjectId = String(projectId || '').trim();
+  codexDiagLatestTs = 0;
+  codexDiagLogs = [];
+  codexDiagError = '';
+  renderCodexDiagnosticsPanel();
+}
+
+function buildCodexCitationSnippet(citation, index) {
+  const file = String(citation?.file || '').trim() || 'unknown-file';
+  const line = Number(citation?.line || 0) > 0 ? `:${Number(citation.line)}` : '';
+  const snippet = String(citation?.snippet || '').trim();
+  const header = `// [${index + 1}] ${file}${line}`;
+  return snippet ? `${header}\n${snippet}` : `${header}\n// snippet unavailable`;
+}
+
+function addCodexAnswerNetwork({ question, answer, citations = [] }) {
+  if (!view?.canvas || !view?.graph) {
+    return { addedNodes: [], updatedNodes: [], addedEdges: [], updatedEdges: [], errors: ['No active graph.'] };
+  }
+
+  const rect = view.canvas.getBoundingClientRect();
+  const center = view.screenToWorld(rect.width / 2, rect.height / 2);
+  const outcome = {
+    addedNodes: [],
+    updatedNodes: [],
+    addedEdges: [],
+    updatedEdges: [],
+    errors: []
+  };
+  const nowLabel = new Date().toLocaleString();
+  const safeAnswer = String(answer || '').trim() || '_No answer returned._';
+  const safeQuestion = String(question || '').trim() || '_No question provided._';
+  const citationList = Array.isArray(citations) ? citations.filter((entry) => entry && typeof entry === 'object') : [];
+  const visibleCitations = citationList.slice(0, 6);
+
+  const questionNodeId = view.addNode({
+    type: 'html',
+    component: 'MarkdownBlock',
+    x: center.x - 470,
+    y: center.y - 120,
+    w: 420,
+    h: 180,
+    props: { title: `Codex Question (${nowLabel})` },
+    data: { markdown: `### Codex Question\n\n${safeQuestion}` }
+  });
+  const answerNodeId = view.addNode({
+    type: 'html',
+    component: 'MarkdownBlock',
+    x: center.x - 10,
+    y: center.y - 120,
+    w: 460,
+    h: 280,
+    props: { title: 'Codex Answer' },
+    data: { markdown: safeAnswer }
+  });
+  if (questionNodeId) outcome.addedNodes.push(questionNodeId);
+  if (answerNodeId) outcome.addedNodes.push(answerNodeId);
+
+  if (questionNodeId && answerNodeId) {
+    const edgeId = view.addEdge(questionNodeId, answerNodeId, { label: 'answers' });
+    if (edgeId) outcome.addedEdges.push(edgeId);
+  }
+
+  if (!visibleCitations.length && answerNodeId) {
+    const fallbackId = view.addNode({
+      type: 'html-text',
+      x: center.x - 10,
+      y: center.y + 190,
+      w: 460,
+      h: 120,
+      text: 'No citations returned by Codex for this answer.'
+    });
+    if (fallbackId) {
+      outcome.addedNodes.push(fallbackId);
+      const edgeId = view.addEdge(answerNodeId, fallbackId, { label: 'sources' });
+      if (edgeId) outcome.addedEdges.push(edgeId);
+    }
+  } else {
+    visibleCitations.forEach((citation, index) => {
+      const file = String(citation?.file || '').trim() || `citation_${index + 1}.txt`;
+      const filename = file.split(/[\\/]/).pop() || `citation_${index + 1}.txt`;
+      const nodeId = view.addNode({
+        type: 'html',
+        component: 'CodeSnippet',
+        x: center.x - 10,
+        y: center.y + 190 + index * 150,
+        w: 460,
+        h: 130,
+        props: { filename },
+        data: { code: buildCodexCitationSnippet(citation, index) }
+      });
+      if (!nodeId) return;
+      outcome.addedNodes.push(nodeId);
+      if (answerNodeId) {
+        const edgeId = view.addEdge(answerNodeId, nodeId, { label: `cite ${index + 1}` });
+        if (edgeId) outcome.addedEdges.push(edgeId);
+      }
+    });
+  }
+
+  focusOnAiResult(answerNodeId || questionNodeId, outcome);
+  return outcome;
+}
+
+async function handleCodexSendFromComposer() {
+  if (codexComposerBusy || aiRequestPending) return;
+  const state = getCodexComposerState();
+  if (!state.eligible) {
+    setStatus(state.reason || 'Codex is unavailable for this project.', 2200);
+    updateComposerModeUi();
+    updateSendButton();
+    return;
+  }
+  const question = String(els.aiPromptInput?.value || '').trim();
+  if (!question) return;
+  const projectId = String(state.project?.id || activeProjectId || '').trim();
+  if (!projectId) {
+    setStatus('Select a project first.', 1600);
+    return;
+  }
+
+  resetCodexDiagnosticsTrace(projectId);
+  setCodexDiagnosticsOpen(true);
+  setCodexComposerBusy(true);
+  setStatus('Asking Codex...', 0);
+  try {
+    const response = await apiFetch(`/api/projects/${encodeURIComponent(projectId)}/repository/query`, {
+      method: 'POST',
+      body: { question }
+    });
+    const answer = String(response?.answer || '').trim() || 'No answer returned.';
+    const citations = Array.isArray(response?.citations) ? response.citations : [];
+    const outcome = addCodexAnswerNetwork({ question, answer, citations });
+    if (response?.repository) {
+      updateProjectIndexEntry(projectId, {
+        repository: normalizeRepositoryEntry(response.repository),
+        updatedAt: Date.now()
+      });
+      refreshProjectList();
+    } else {
+      await refreshProjectFromServer(projectId);
+    }
+    await refreshRepositoryHealth(projectId);
+    if (els.aiPromptInput) els.aiPromptInput.value = '';
+    updateSendButton();
+    const nodeCount = outcome.addedNodes.length + outcome.updatedNodes.length;
+    const edgeCount = outcome.addedEdges.length + outcome.updatedEdges.length;
+    setStatus(`Codex mapped to canvas: ${nodeCount} node${nodeCount === 1 ? '' : 's'}, ${edgeCount} edge${edgeCount === 1 ? '' : 's'}.`, 2600);
+  } catch (err) {
+    codexDiagError = String(err?.message || 'Codex query failed.').trim();
+    renderCodexDiagnosticsPanel();
+    setStatus('Codex query failed.', 2400);
+  } finally {
+    setCodexComposerBusy(false);
+    await refreshCodexDiagnosticsPanel();
+    stopCodexDiagnosticsPolling();
+    renderCodexDiagnosticsPanel();
+  }
+}
+
+async function handleComposerSend() {
+  if (composerMode === COMPOSER_MODE_CODEX) {
+    await handleCodexSendFromComposer();
+    return;
+  }
+  await handleAiSendFromComposer();
 }
 
 async function buildComponentUpdate(config, values, node) {
@@ -2148,6 +2508,161 @@ function hasAiInput() {
   return Boolean(prompt || hasMedia);
 }
 
+function hasComposerInput() {
+  if (composerMode === COMPOSER_MODE_CODEX) {
+    return Boolean(String(els.aiPromptInput?.value || '').trim());
+  }
+  return hasAiInput();
+}
+
+function getCodexComposerState(projectId = activeProjectId) {
+  const state = {
+    eligible: false,
+    reason: '',
+    project: null,
+    repository: null,
+    health: null
+  };
+  if (!IS_SERVER_MODE || forceClientMode) {
+    state.reason = 'Codex mode requires server mode.';
+    return state;
+  }
+  const project = getProjectEntry(projectId);
+  if (!project) {
+    state.reason = 'Select a project to use Codex.';
+    return state;
+  }
+  state.project = project;
+  const repository = project.repository || null;
+  if (!repository) {
+    state.reason = 'Link a repository to this project to enable Codex.';
+    return state;
+  }
+  state.repository = repository;
+  if (repository.status !== 'ready') {
+    state.reason = 'Repository sync/index is still in progress.';
+    return state;
+  }
+  const health = getRepoAssistantHealth(project.id);
+  state.health = health;
+  if (!health) {
+    state.reason = 'Checking repository health...';
+    return state;
+  }
+  if (!health.ready) {
+    const issue = Array.isArray(health.issues) ? String(health.issues[0] || '').trim() : '';
+    state.reason = issue || 'Repository diagnostics are not ready.';
+    return state;
+  }
+  state.eligible = true;
+  state.reason = 'Codex is ready.';
+  return state;
+}
+
+function ensureCodexComposerHealth(projectId = activeProjectId) {
+  const project = getProjectEntry(projectId);
+  const repository = project?.repository || null;
+  if (!project?.id || !repository) return;
+  if (repository.status !== 'ready') return;
+  if (getRepoAssistantHealth(project.id)) return;
+  if (repoAssistantHealthBusy) return;
+  void refreshRepositoryHealth(project.id).then(() => {
+    updateComposerModeUi();
+    updateSendButton();
+  });
+}
+
+function clearAiComposerAttachment() {
+  if (els.aiMediaInput) {
+    els.aiMediaInput.value = '';
+  }
+  setAiComposerMediaFile(null);
+}
+
+function setComposerMode(mode, options = {}) {
+  const next = mode === COMPOSER_MODE_CODEX ? COMPOSER_MODE_CODEX : COMPOSER_MODE_AI;
+  if (next === COMPOSER_MODE_CODEX) {
+    const state = getCodexComposerState();
+    if (!state.eligible) {
+      composerMode = COMPOSER_MODE_AI;
+      if (!options.silent && state.reason) {
+        setStatus(state.reason, 1800);
+      }
+    } else {
+      composerMode = COMPOSER_MODE_CODEX;
+      clearAiComposerAttachment();
+    }
+  } else {
+    composerMode = COMPOSER_MODE_AI;
+  }
+  updateComposerModeUi();
+  updateSendButton();
+}
+
+function setCodexComposerBusy(active) {
+  codexComposerBusy = Boolean(active);
+  if (els.sendBtn) {
+    els.sendBtn.classList.toggle('is-busy', aiRequestPending || codexComposerBusy);
+    els.sendBtn.setAttribute('aria-busy', aiRequestPending || codexComposerBusy ? 'true' : 'false');
+  }
+  if (els.inputBar) {
+    els.inputBar.classList.toggle('is-ai-busy', aiRequestPending || codexComposerBusy);
+  }
+  updateComposerModeUi();
+  updateSendButton();
+}
+
+function updateComposerModeUi() {
+  const state = getCodexComposerState();
+  if (state.repository && state.repository.status === 'ready' && !state.health) {
+    ensureCodexComposerHealth(state.project?.id || activeProjectId);
+  }
+  if (composerMode === COMPOSER_MODE_CODEX && !state.eligible && !codexComposerBusy) {
+    composerMode = COMPOSER_MODE_AI;
+  }
+
+  if (els.composerModeAi) {
+    const active = composerMode === COMPOSER_MODE_AI;
+    els.composerModeAi.classList.toggle('is-active', active);
+    els.composerModeAi.setAttribute('aria-pressed', active ? 'true' : 'false');
+  }
+  if (els.composerModeCodex) {
+    const active = composerMode === COMPOSER_MODE_CODEX;
+    els.composerModeCodex.classList.toggle('is-active', active);
+    els.composerModeCodex.setAttribute('aria-pressed', active ? 'true' : 'false');
+    els.composerModeCodex.disabled = !state.eligible;
+    els.composerModeCodex.setAttribute('title', state.eligible ? 'Ask repository questions with Codex' : (state.reason || 'Codex unavailable'));
+  }
+  if (els.composerModeHint) {
+    if (composerMode === COMPOSER_MODE_CODEX && state.eligible) {
+      const repoLabel = state.repository?.owner && state.repository?.repo
+        ? `${state.repository.owner}/${state.repository.repo}`
+        : (state.repository?.url || 'repository');
+      els.composerModeHint.textContent = `Codex mode -> ${repoLabel}`;
+    } else if (!state.eligible && state.reason) {
+      els.composerModeHint.textContent = state.reason;
+    } else {
+      els.composerModeHint.textContent = 'AI mode';
+    }
+  }
+
+  const inCodexMode = composerMode === COMPOSER_MODE_CODEX;
+  if (els.aiPromptInput) {
+    els.aiPromptInput.placeholder = inCodexMode
+      ? 'Ask Codex about architecture, data flow, files, APIs, and symbols...'
+      : 'Cast your spell.....';
+  }
+  if (els.aiUploadBtn) {
+    els.aiUploadBtn.disabled = inCodexMode || aiRequestPending || codexComposerBusy;
+    els.aiUploadBtn.setAttribute('title', inCodexMode ? 'Attachments are disabled in Codex mode' : 'Upload file');
+  }
+  if (els.codexDiagToggle) {
+    els.codexDiagToggle.disabled = !state.project;
+    els.codexDiagToggle.textContent = codexDiagOpen ? 'Hide Diagnostics' : 'Diagnostics';
+    els.codexDiagToggle.setAttribute('aria-pressed', codexDiagOpen ? 'true' : 'false');
+  }
+}
+
 function getAiFollowUpNode() {
   if (!view?.graph || !selectedNodeId) return null;
   const node = view.graph.getNode(selectedNodeId);
@@ -2175,17 +2690,28 @@ function hasAiFollowUpInput(node) {
 function setAiRequestState(active) {
   aiRequestPending = Boolean(active);
   if (els.sendBtn) {
-    els.sendBtn.classList.toggle('is-busy', aiRequestPending);
-    els.sendBtn.setAttribute('aria-busy', aiRequestPending ? 'true' : 'false');
+    els.sendBtn.classList.toggle('is-busy', aiRequestPending || codexComposerBusy);
+    els.sendBtn.setAttribute('aria-busy', aiRequestPending || codexComposerBusy ? 'true' : 'false');
   }
   if (els.inputBar) {
-    els.inputBar.classList.toggle('is-ai-busy', aiRequestPending);
+    els.inputBar.classList.toggle('is-ai-busy', aiRequestPending || codexComposerBusy);
   }
+  updateComposerModeUi();
   updateSendButton();
 }
 
 function updateAiSendButton() {
   if (!els.sendBtn) return;
+  if (composerMode === COMPOSER_MODE_CODEX) {
+    const state = getCodexComposerState();
+    if (state.repository && state.repository.status === 'ready' && !state.health) {
+      ensureCodexComposerHealth(state.project?.id || activeProjectId);
+    }
+    const question = String(els.aiPromptInput?.value || '').trim();
+    els.sendBtn.textContent = codexComposerBusy ? 'Asking...' : 'Ask Codex';
+    els.sendBtn.disabled = aiRequestPending || codexComposerBusy || !state.eligible || !question;
+    return;
+  }
   const followUpNode = getAiFollowUpNode();
   if (followUpNode) {
     els.sendBtn.textContent = 'Run';
@@ -2797,7 +3323,11 @@ function setAiComposerMediaFile(file) {
   }
   if (els.aiUploadBtn) {
     els.aiUploadBtn.classList.toggle('has-file', Boolean(aiComposerMediaFile));
-    els.aiUploadBtn.title = aiComposerMediaFile ? aiComposerMediaFile.name : 'Upload file';
+    if (composerMode === COMPOSER_MODE_CODEX) {
+      els.aiUploadBtn.title = 'Attachments are disabled in Codex mode';
+    } else {
+      els.aiUploadBtn.title = aiComposerMediaFile ? aiComposerMediaFile.name : 'Upload file';
+    }
   }
   updateSendButton();
 }
@@ -2820,6 +3350,35 @@ function getNodeIdFromEventTarget(target) {
   if (!nodeId) return null;
   if (!view?.graph?.getNode(nodeId)) return null;
   return nodeId;
+}
+
+function handleHtmlPreviewContextBridge(event) {
+  const payload = event?.data;
+  if (!payload || typeof payload !== 'object') return;
+  if (payload.type !== HTML_PREVIEW_CONTEXT_BRIDGE_TYPE) return;
+
+  const nodeId = String(payload.nodeId || '').trim();
+  if (!nodeId) return;
+
+  const localX = Number(payload.clientX);
+  const localY = Number(payload.clientY);
+  if (!Number.isFinite(localX) || !Number.isFinite(localY)) return;
+
+  const nodeEl = getNodeElement(nodeId);
+  if (!(nodeEl instanceof HTMLElement)) return;
+  const frame = nodeEl.querySelector('.ew-html-preview-frame');
+  if (!(frame instanceof HTMLIFrameElement)) return;
+  if (event.source !== frame.contentWindow) return;
+
+  const rect = frame.getBoundingClientRect();
+  const clampedX = Math.min(Math.max(localX, 0), rect.width);
+  const clampedY = Math.min(Math.max(localY, 0), rect.height);
+
+  openNodeContextMenu({
+    nodeId,
+    clientX: rect.left + clampedX,
+    clientY: rect.top + clampedY
+  });
 }
 
 function isNodeContextMenuTarget(target) {
@@ -3275,6 +3834,284 @@ async function submitProjectCreateForm() {
   }
 }
 
+function formatProjectMetaUpdatedAt(value) {
+  const ts = Number(value || 0);
+  if (!Number.isFinite(ts) || ts <= 0) return 'unknown';
+  const date = new Date(ts);
+  if (Number.isNaN(date.getTime())) return 'unknown';
+  return date.toLocaleString();
+}
+
+function getProjectManageProjectId() {
+  return String(projectManageModalProjectId || activeProjectId || '').trim();
+}
+
+function getProjectManageProjectEntry() {
+  const id = getProjectManageProjectId();
+  if (!id) return null;
+  return getProjectEntry(id);
+}
+
+function setProjectManageStatus(message = '') {
+  if (!els.projectManageStatus) return;
+  els.projectManageStatus.textContent = String(message || '').trim();
+}
+
+function stopProjectManagePolling() {
+  if (projectManagePollTimer) {
+    window.clearInterval(projectManagePollTimer);
+    projectManagePollTimer = null;
+  }
+}
+
+function updateProjectManageControls() {
+  const project = getProjectManageProjectEntry();
+  const repository = project?.repository || null;
+  const hasRepository = Boolean(repository);
+  const serverReady = IS_SERVER_MODE && !forceClientMode;
+  const busy = projectManageRenameBusy || projectManageStatusBusy || projectManageResyncBusy;
+
+  if (els.projectManageSave) {
+    els.projectManageSave.disabled = busy;
+    els.projectManageSave.textContent = projectManageRenameBusy ? 'Saving...' : 'Save';
+  }
+  if (els.projectManageClose) els.projectManageClose.disabled = busy;
+  if (els.projectManageCancel) els.projectManageCancel.disabled = busy;
+  if (els.projectManageName) els.projectManageName.disabled = busy;
+
+  if (els.projectManageCheckStatus) {
+    els.projectManageCheckStatus.disabled = busy || !serverReady || !hasRepository;
+    els.projectManageCheckStatus.textContent = projectManageStatusBusy ? 'Checking...' : 'Status Check';
+    const title = !serverReady
+      ? 'Status check requires server mode'
+      : hasRepository
+        ? 'Refresh repository diagnostics'
+        : 'No linked repository';
+    els.projectManageCheckStatus.setAttribute('title', title);
+  }
+
+  if (els.projectManageResync) {
+    els.projectManageResync.disabled = busy || !serverReady || !hasRepository;
+    els.projectManageResync.textContent = projectManageResyncBusy ? 'Queueing...' : 'Resync';
+    const title = !serverReady
+      ? 'Resync requires server mode'
+      : hasRepository
+        ? 'Queue repository clone/pull and indexing'
+        : 'No linked repository';
+    els.projectManageResync.setAttribute('title', title);
+  }
+}
+
+function renderProjectManageMeta() {
+  const project = getProjectManageProjectEntry();
+  if (!project) {
+    if (els.projectManageMeta) {
+      els.projectManageMeta.textContent = 'Project metadata is unavailable.';
+    }
+    if (els.projectManageRepoStatus) {
+      els.projectManageRepoStatus.textContent = 'No repository linked to this project.';
+    }
+    if (els.projectManageRepoDiagnostics) {
+      els.projectManageRepoDiagnostics.textContent = '';
+    }
+    updateProjectManageControls();
+    return;
+  }
+
+  const boardCount = getBoardsForProject(project.id).length;
+  if (els.projectManageMeta) {
+    els.projectManageMeta.textContent = [
+      `id: ${project.id}`,
+      `boards: ${boardCount}`,
+      `updated: ${formatProjectMetaUpdatedAt(project.updatedAt)}`
+    ].join(' | ');
+  }
+
+  const repository = project.repository || null;
+  const health = getRepoAssistantHealth(project.id);
+  if (els.projectManageRepoStatus) {
+    els.projectManageRepoStatus.textContent = formatRepoStatusText(repository, health);
+  }
+  if (els.projectManageRepoDiagnostics) {
+    if (!repository) {
+      els.projectManageRepoDiagnostics.textContent = '';
+    } else {
+      els.projectManageRepoDiagnostics.textContent = formatRepoDiagnosticsText(health);
+    }
+  }
+  updateProjectManageControls();
+}
+
+async function refreshProjectManageStatus(options = {}) {
+  const id = getProjectManageProjectId();
+  if (!id) return;
+  const force = Boolean(options.force);
+  const silent = Boolean(options.silent);
+  if (!force && (projectManageRenameBusy || projectManageStatusBusy || projectManageResyncBusy)) return;
+
+  const current = getProjectEntry(id);
+  if (!current) {
+    setProjectManageModalOpen(false);
+    return;
+  }
+
+  if (!silent) {
+    setProjectManageStatus('Checking repository status...');
+  }
+  projectManageStatusBusy = true;
+  updateProjectManageControls();
+  try {
+    await refreshProjectFromServer(id);
+    const refreshed = getProjectEntry(id);
+    if (refreshed?.repository) {
+      await refreshRepositoryHealth(id);
+    } else {
+      setRepoAssistantHealth(id, null);
+    }
+    renderProjectManageMeta();
+    if (!silent) {
+      setProjectManageStatus('Status refreshed.');
+    }
+  } catch (err) {
+    if (!silent) {
+      setProjectManageStatus(`Status check failed: ${err?.message || 'unknown error'}`);
+    }
+  } finally {
+    projectManageStatusBusy = false;
+    updateProjectManageControls();
+  }
+}
+
+function startProjectManagePolling() {
+  stopProjectManagePolling();
+  if (!els.projectManageModal || els.projectManageModal.hidden) return;
+  if (!IS_SERVER_MODE || forceClientMode) return;
+  projectManagePollTimer = window.setInterval(() => {
+    void refreshProjectManageStatus({ silent: true });
+  }, 3000);
+}
+
+function setProjectManageModalOpen(open, options = {}) {
+  if (!els.projectManageModal) return;
+  const isOpen = Boolean(open);
+  if (!isOpen) {
+    els.projectManageModal.hidden = true;
+    projectManageModalProjectId = '';
+    projectManageRenameBusy = false;
+    projectManageStatusBusy = false;
+    projectManageResyncBusy = false;
+    setProjectManageStatus('');
+    stopProjectManagePolling();
+    updateProjectManageControls();
+    return;
+  }
+
+  const requestedProjectId = String(options.projectId || activeProjectId || '').trim();
+  if (!requestedProjectId) {
+    setStatus('Select a project first.', 1500);
+    return;
+  }
+  const project = getProjectEntry(requestedProjectId);
+  if (!project) {
+    setStatus('Project not found.', 1500);
+    return;
+  }
+
+  projectManageModalProjectId = requestedProjectId;
+  projectManageRenameBusy = false;
+  projectManageStatusBusy = false;
+  projectManageResyncBusy = false;
+  els.projectManageModal.hidden = false;
+  if (els.projectManageName) {
+    els.projectManageName.value = project.name || 'Untitled Project';
+  }
+  setProjectManageStatus(IS_SERVER_MODE && !forceClientMode
+    ? ''
+    : 'Repository status actions require server mode.');
+  renderProjectManageMeta();
+  updateProjectManageControls();
+  window.setTimeout(() => {
+    els.projectManageName?.focus();
+    els.projectManageName?.select();
+  }, 0);
+  void refreshProjectManageStatus({ silent: true, force: true });
+  startProjectManagePolling();
+}
+
+async function submitProjectManageForm() {
+  if (projectManageRenameBusy || projectManageStatusBusy || projectManageResyncBusy) return;
+  const id = getProjectManageProjectId();
+  if (!id) return;
+  const nextName = String(els.projectManageName?.value || '').trim();
+  if (!nextName) {
+    setProjectManageStatus('Project name is required.');
+    els.projectManageName?.focus();
+    return;
+  }
+  projectManageRenameBusy = true;
+  updateProjectManageControls();
+  try {
+    const ok = await renameProject(id, nextName);
+    if (!ok) {
+      setProjectManageStatus('Rename failed.');
+      return;
+    }
+    const refreshed = getProjectEntry(id);
+    if (els.projectManageName && refreshed?.name) {
+      els.projectManageName.value = refreshed.name;
+    }
+    setProjectManageStatus('Project saved.');
+    renderProjectManageMeta();
+  } finally {
+    projectManageRenameBusy = false;
+    updateProjectManageControls();
+  }
+}
+
+async function handleProjectManageStatusCheck() {
+  await refreshProjectManageStatus({ force: true, silent: false });
+}
+
+async function handleProjectManageResync() {
+  if (projectManageRenameBusy || projectManageStatusBusy || projectManageResyncBusy) return;
+  const id = getProjectManageProjectId();
+  if (!id) return;
+  const project = getProjectEntry(id);
+  if (!project?.repository) {
+    setProjectManageStatus('This project has no linked repository.');
+    return;
+  }
+  if (!(await ensureServerMode())) {
+    setProjectManageStatus('Repository resync requires server mode.');
+    return;
+  }
+
+  projectManageResyncBusy = true;
+  updateProjectManageControls();
+  setProjectManageStatus('Queueing repository resync...');
+  try {
+    const payload = await apiFetch(`/api/projects/${encodeURIComponent(id)}/repository/resync`, {
+      method: 'POST'
+    });
+    if (payload?.repository) {
+      updateProjectIndexEntry(id, {
+        repository: normalizeRepositoryEntry(payload.repository),
+        updatedAt: Date.now()
+      });
+      refreshProjectList();
+    } else {
+      await refreshProjectFromServer(id);
+    }
+    await refreshProjectManageStatus({ force: true, silent: true });
+    setProjectManageStatus('Repository resync queued.');
+  } catch (err) {
+    setProjectManageStatus(`Resync failed: ${err?.message || 'unknown error'}`);
+  } finally {
+    projectManageResyncBusy = false;
+    updateProjectManageControls();
+  }
+}
+
 function getSelectedProvider() {
   const provider = els.providerSelect?.value || 'openai';
   return provider === 'gemini' ? 'gemini' : 'openai';
@@ -3709,6 +4546,9 @@ function refreshProjectList() {
   if (activeProjectEdit?.projectId && !projectIndex.some((entry) => entry.id === activeProjectEdit.projectId)) {
     cancelProjectEdit({ force: true });
   }
+  if (projectManageModalProjectId && !projectIndex.some((entry) => entry.id === projectManageModalProjectId)) {
+    setProjectManageModalOpen(false);
+  }
   const current = activeProjectId;
   els.projectSelect.innerHTML = '';
   projectIndex.forEach((project) => {
@@ -3722,7 +4562,16 @@ function refreshProjectList() {
   } else if (projectIndex.length) {
     els.projectSelect.value = projectIndex[0].id;
   }
+  if (projectManageModalProjectId && els.projectManageModal && !els.projectManageModal.hidden) {
+    const managedProject = getProjectEntry(projectManageModalProjectId);
+    if (managedProject && els.projectManageName && !projectManageRenameBusy) {
+      els.projectManageName.value = managedProject.name || 'Untitled Project';
+    }
+    renderProjectManageMeta();
+  }
   updateRepoAssistantButton();
+  updateComposerModeUi();
+  updateSendButton();
 }
 
 async function refreshProjectsFromServer() {
@@ -3798,6 +4647,8 @@ function setLocalForkMode(value) {
   } else {
     startProjectPolling();
   }
+  updateComposerModeUi();
+  updateSendButton();
 }
 
 async function activateLocalForkMode(options = {}) {
@@ -4076,93 +4927,18 @@ async function renameProject(projectId, name) {
 }
 
 function startProjectEdit(projectId = activeProjectId) {
-  if (!projectId) {
-    setStatus('Select a project first.', 1500);
-    return;
-  }
-  const project = projectIndex.find((entry) => entry.id === projectId);
-  if (!project || !els.projectSelect || !els.projectSelectWrap) return;
-
-  if (activeProjectEdit?.projectId === projectId) {
-    activeProjectEdit.input?.focus();
-    activeProjectEdit.input?.select();
-    return;
-  }
-  if (activeProjectEdit) {
-    cancelProjectEdit({ force: true });
-  }
-
-  const input = document.createElement('input');
-  input.type = 'text';
-  input.className = 'project-rename-input';
-  input.value = project.name || 'Untitled Project';
-  input.setAttribute('aria-label', 'Rename project');
-
-  els.projectSelectWrap.classList.add('is-editing');
-  els.projectSelectWrap.appendChild(input);
-  els.projectSelect.disabled = true;
-  els.projectSelect.setAttribute('aria-hidden', 'true');
-  els.btnRenameProject?.setAttribute('aria-pressed', 'true');
-  if (els.btnRenameProject) {
-    els.btnRenameProject.disabled = true;
-  }
-
-  activeProjectEdit = {
-    projectId,
-    originalName: project.name || 'Untitled Project',
-    input,
-    committing: false
-  };
-
-  input.addEventListener('keydown', (event) => {
-    if (event.key === 'Enter') {
-      event.preventDefault();
-      commitProjectEdit(input.value);
-    }
-    if (event.key === 'Escape') {
-      event.preventDefault();
-      cancelProjectEdit({ restoreFocus: true, force: true });
-    }
-  });
-  input.addEventListener('blur', () => {
-    commitProjectEdit(input.value);
-  });
-
-  input.focus();
-  input.select();
+  setProjectManageModalOpen(true, { projectId });
 }
 
 async function commitProjectEdit(value) {
-  const session = activeProjectEdit;
-  if (!session?.projectId || session.committing) return;
+  const id = getProjectManageProjectId();
   const nextName = String(value || '').trim();
-  if (!nextName) {
-    setStatus('Project name is empty.', 1600);
-    session.input?.focus();
-    session.input?.select();
-    return;
-  }
-  if (nextName === session.originalName) {
-    cancelProjectEdit({ force: true });
-    return;
-  }
-  session.committing = true;
-  const ok = await renameProject(session.projectId, nextName);
-  if (activeProjectEdit !== session) return;
-  if (ok) {
-    cancelProjectEdit({ force: true });
-    return;
-  }
-  session.committing = false;
-  session.input?.focus();
-  session.input?.select();
+  if (!id || !nextName) return;
+  await renameProject(id, nextName);
 }
 
 function cancelProjectEdit(options = {}) {
-  const session = activeProjectEdit;
-  if (!session) return;
-  if (session.committing && !options.force) return;
-  session.input?.remove();
+  activeProjectEdit = null;
   els.projectSelectWrap?.classList.remove('is-editing');
   if (els.projectSelect) {
     els.projectSelect.disabled = false;
@@ -4172,7 +4948,6 @@ function cancelProjectEdit(options = {}) {
     els.btnRenameProject.disabled = false;
     els.btnRenameProject.removeAttribute('aria-pressed');
   }
-  activeProjectEdit = null;
   if (options.restoreFocus && els.projectSelect) {
     els.projectSelect.focus();
   }
@@ -4183,6 +4958,7 @@ async function activateProject(projectId, options = {}) {
   if (!projectIndex.some((entry) => entry.id === projectId)) return;
   if (activeProjectId === projectId && !options.force) return;
   cancelProjectEdit({ force: true });
+  setProjectManageModalOpen(false);
   stopProjectPolling();
   const switchSeq = ++projectSwitchSeq;
   projectSwitchDepth += 1;
@@ -4202,6 +4978,11 @@ async function activateProject(projectId, options = {}) {
 
     activeProjectId = projectId;
     activeBoardId = null;
+    if (codexDiagOpen) {
+      resetCodexDiagnosticsTrace(projectId);
+      void refreshCodexDiagnosticsPanel();
+    }
+    ensureCodexComposerHealth(projectId);
     refreshProjectList();
     refreshBoardList();
 
@@ -4265,6 +5046,11 @@ async function activateProject(projectId, options = {}) {
 
     const localProjectId = forceClientMode && activeProjectId ? activeProjectId : projectId;
     activeProjectId = localProjectId;
+    if (codexDiagOpen) {
+      resetCodexDiagnosticsTrace(localProjectId);
+      void refreshCodexDiagnosticsPanel();
+    }
+    ensureCodexComposerHealth(localProjectId);
     let nextBoardId = loadActiveBoardIdForProject(localProjectId);
     const boards = getBoardsForProject(localProjectId);
     if (!boards.some((entry) => entry.id === nextBoardId)) {
@@ -7362,6 +8148,50 @@ function formatJobMonitorWorkerBlock(label, worker) {
   return lines.join('\n');
 }
 
+function formatJobMonitorCodexLiveBlock(live) {
+  const item = live && typeof live === 'object' ? live : {};
+  const active = Boolean(item.active);
+  const projectId = String(item.projectId || '').trim() || '-';
+  const phase = String(item.phase || '').trim() || '-';
+  const eventCount = Number(item.eventCount || 0);
+  const lastEventType = String(item.lastEventType || '').trim() || '-';
+  const lastEventAt = formatJobMonitorTimestamp(item.lastEventAt || 0);
+  const startedAt = formatJobMonitorTimestamp(item.startedAt || 0);
+  const lastError = String(item.lastError || '').trim();
+  const lines = [
+    `Codex Index Live: ${active ? 'active' : 'idle'} | project=${projectId} | phase=${phase}`,
+    `events=${eventCount} | lastEvent=${lastEventType} @ ${lastEventAt} | started=${startedAt}`
+  ];
+  if (lastError) {
+    lines.push(`lastError: ${lastError}`);
+  }
+  return lines.join('\n');
+}
+
+function formatJobMonitorLogDetails(details) {
+  if (details == null) return '';
+  if (typeof details === 'string') return details;
+  try {
+    const raw = JSON.stringify(details);
+    if (!raw) return '';
+    return raw.length > 280 ? `${raw.slice(0, 280)}...` : raw;
+  } catch (err) {
+    return '';
+  }
+}
+
+function formatJobMonitorLogLine(entry) {
+  if (!entry || typeof entry !== 'object') return '-';
+  const ts = formatJobMonitorTimestamp(entry.ts || Date.now());
+  const level = String(entry.level || 'info').trim().toUpperCase();
+  const scope = String(entry.scope || 'app').trim();
+  const event = String(entry.event || 'event').trim();
+  const details = formatJobMonitorLogDetails(entry.details);
+  return details
+    ? `${ts} [${level}] ${scope}/${event} ${details}`
+    : `${ts} [${level}] ${scope}/${event}`;
+}
+
 function renderJobMonitorPanel() {
   if (!els.jobMonitor) return;
   els.jobMonitor.hidden = !jobMonitorOpen;
@@ -7382,12 +8212,24 @@ function renderJobMonitorPanel() {
       return;
     }
     const jobs = jobMonitorSnapshot && typeof jobMonitorSnapshot === 'object' ? jobMonitorSnapshot : {};
+    const logLines = Array.isArray(jobMonitorLogs) ? jobMonitorLogs.slice(-18).map((entry) => formatJobMonitorLogLine(entry)) : [];
+    const codexTraceLines = Array.isArray(jobMonitorCodexTraceLogs)
+      ? jobMonitorCodexTraceLogs.slice(-40).map((entry) => formatJobMonitorLogLine(entry))
+      : [];
     const sections = [
       formatJobMonitorWorkerBlock('Repository Sync Worker', jobs.repository),
       '',
       formatJobMonitorWorkerBlock('Codex Index Worker', jobs.codexIndex),
       '',
-      formatJobMonitorWorkerBlock('Search Worker', jobs.search)
+      formatJobMonitorCodexLiveBlock(jobs?.codexIndex?.live),
+      '',
+      formatJobMonitorWorkerBlock('Search Worker', jobs.search),
+      '',
+      'Codex Index Trace:',
+      ...(codexTraceLines.length ? codexTraceLines : ['- No codex-index logs yet.']),
+      '',
+      'Recent Logs:',
+      ...(logLines.length ? logLines : ['- No logs yet.'])
     ];
     els.jobMonitorBody.textContent = sections.join('\n');
   }
@@ -7408,6 +8250,53 @@ async function refreshJobMonitorSnapshot() {
   try {
     const payload = await apiFetch('/api/debug/jobs');
     jobMonitorSnapshot = payload?.jobs && typeof payload.jobs === 'object' ? payload.jobs : {};
+    const codexProjectId = String(
+      jobMonitorSnapshot?.codexIndex?.currentJob?.projectId
+      || jobMonitorSnapshot?.codexIndex?.live?.projectId
+      || ''
+    ).trim();
+    if (codexProjectId !== jobMonitorCodexTraceProjectId) {
+      jobMonitorCodexTraceProjectId = codexProjectId;
+      jobMonitorCodexTraceLogs = [];
+      jobMonitorCodexTraceLatestTs = 0;
+    }
+
+    const codexTraceUrl = new URL('/api/debug/logs', window.location.origin);
+    codexTraceUrl.searchParams.set('limit', '80');
+    codexTraceUrl.searchParams.set('scope', 'codex-index');
+    codexTraceUrl.searchParams.set('since', String(jobMonitorCodexTraceLatestTs || 0));
+    if (jobMonitorCodexTraceProjectId) {
+      codexTraceUrl.searchParams.set('projectId', jobMonitorCodexTraceProjectId);
+    }
+    const codexTracePayload = await apiFetch(`${codexTraceUrl.pathname}${codexTraceUrl.search}`);
+    const nextCodexLogs = Array.isArray(codexTracePayload?.logs) ? codexTracePayload.logs : [];
+    if (nextCodexLogs.length) {
+      if (jobMonitorCodexTraceLatestTs > 0) {
+        jobMonitorCodexTraceLogs = [...jobMonitorCodexTraceLogs, ...nextCodexLogs].slice(-240);
+      } else {
+        jobMonitorCodexTraceLogs = nextCodexLogs.slice(-240);
+      }
+    }
+    const codexLatestTs = Number(codexTracePayload?.latestTs || 0);
+    if (Number.isFinite(codexLatestTs) && codexLatestTs > 0) {
+      jobMonitorCodexTraceLatestTs = Math.max(jobMonitorCodexTraceLatestTs, codexLatestTs);
+    }
+
+    const logsPayload = await apiFetch(`/api/debug/logs?limit=30&since=${encodeURIComponent(jobMonitorLogsLatestTs || 0)}`);
+    const nextLogs = Array.isArray(logsPayload?.logs) ? logsPayload.logs : [];
+    if (nextLogs.length) {
+      if (jobMonitorLogsLatestTs > 0) {
+        jobMonitorLogs = [...jobMonitorLogs, ...nextLogs].slice(-120);
+      } else {
+        jobMonitorLogs = nextLogs.slice(-120);
+      }
+    } else if (!jobMonitorLogs.length && logsPayload?.source) {
+      jobMonitorLogs = [];
+    }
+    const latestTs = Number(logsPayload?.latestTs || 0);
+    if (Number.isFinite(latestTs) && latestTs > 0) {
+      jobMonitorLogsLatestTs = Math.max(jobMonitorLogsLatestTs, latestTs);
+    }
     jobMonitorError = '';
   } catch (err) {
     jobMonitorError = String(err?.message || 'Job snapshot failed.').trim();
@@ -7432,10 +8321,16 @@ function setJobMonitorOpen(open) {
   jobMonitorOpen = nextOpen;
   if (!nextOpen) {
     stopJobMonitorPolling();
+    jobMonitorBusy = false;
   }
   renderJobMonitorPanel();
   updateJobMonitorButton();
   if (!nextOpen) return;
+  jobMonitorLogs = [];
+  jobMonitorLogsLatestTs = 0;
+  jobMonitorCodexTraceLogs = [];
+  jobMonitorCodexTraceLatestTs = 0;
+  jobMonitorCodexTraceProjectId = '';
   void refreshJobMonitorSnapshot();
   startJobMonitorPolling();
 }
@@ -8097,6 +8992,8 @@ async function refreshRepositoryHealth(projectId = activeProjectId) {
     return getRepoAssistantHealth(id);
   } finally {
     repoAssistantHealthBusy = false;
+    updateComposerModeUi();
+    updateSendButton();
   }
 }
 
@@ -8959,6 +9856,8 @@ async function initApp() {
   setEdgeStyle(loadEdgeStyle());
   updateEdgeToggle();
   setAiComposerMediaFile(null);
+  ensureCodexComposerHealth(activeProjectId);
+  updateComposerModeUi();
   const defaultConfig = getDefaultComponentConfig();
   if (defaultConfig) {
     currentComponentKey = defaultConfig.key;

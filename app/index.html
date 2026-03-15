@@ -62,6 +62,13 @@
               <label class="sr-only" for="projectSelect">Project</label>
               <select id="projectSelect" aria-label="Project"></select>
             </div>
+            <button class="btn ghost board-action-btn project-search-btn" id="btnSearch" type="button" aria-label="Search boards and nodes" title="Search">
+              <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14Zm0 2a5 5 0 1 1 0 10 5 5 0 0 1 0-10Z" fill="none"></path>
+                <path d="M16.5 16.5 20 20" fill="none"></path>
+              </svg>
+              <span class="sr-only">Search</span>
+            </button>
             <button class="btn ghost project-rename-btn" id="btnRenameProject" type="button" aria-label="Rename project">
               <svg class="btn-icon" viewBox="0 0 36 36" aria-hidden="true">
                 <path d="M33.87 8.32 28 2.42a2.07 2.07 0 0 0-2.92 0L4.27 23.2l-1.9 8.2a2.06 2.06 0 0 0 2 2.5 2 2 0 0 0 .43 0l8.29-1.9 20.78-20.76a2.07 2.07 0 0 0 0-2.92M12.09 30.2l-7.77 1.63 1.77-7.62L21.66 8.7l6 6ZM29 13.25l-6-6 3.48-3.46 5.9 6Z" fill="currentColor"></path>
@@ -99,22 +106,6 @@
                 <path fill-rule="evenodd" clip-rule="evenodd" d="M1 9.5A1.5 1.5 0 0 0 2.5 11H4v-1H2.5a.5.5 0 0 1-.5-.5v-7a.5.5 0 0 1 .5-.5h7a.5.5 0 0 1 .5.5V4H5.5A1.5 1.5 0 0 0 4 5.5v7A1.5 1.5 0 0 0 5.5 14h7a1.5 1.5 0 0 0 1.5-1.5v-7A1.5 1.5 0 0 0 12.5 4H11V2.5A1.5 1.5 0 0 0 9.5 1h-7A1.5 1.5 0 0 0 1 2.5zm4-4a.5.5 0 0 1 .5-.5h7a.5.5 0 0 1 .5.5v7a.5.5 0 0 1-.5.5h-7a.5.5 0 0 1-.5-.5z" fill="currentColor"/>
               </svg>
               <span class="sr-only">Copy app link</span>
-            </button>
-            <button class="btn ghost board-action-btn" id="btnSearch" type="button" aria-label="Search boards and nodes" title="Search">
-              <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true">
-                <path d="M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14Zm0 2a5 5 0 1 1 0 10 5 5 0 0 1 0-10Z" fill="none"></path>
-                <path d="M16.5 16.5 20 20" fill="none"></path>
-              </svg>
-              <span class="sr-only">Search</span>
-            </button>
-            <button class="btn ghost board-action-btn" id="btnRepoAssistant" type="button" aria-label="Repository assistant" title="Repository assistant">
-              <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true">
-                <path d="M8 7.5h8"></path>
-                <path d="M8 12h6"></path>
-                <path d="M8 16.5h4"></path>
-                <path d="M5.5 4.5h13A1.5 1.5 0 0 1 20 6v12a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 18V6a1.5 1.5 0 0 1 1.5-1.5Z"></path>
-              </svg>
-              <span class="sr-only">Repository assistant</span>
             </button>
             <button class="btn ghost board-action-btn" id="btnJobMonitor" type="button" aria-label="Live job monitor" title="Live job monitor">
               <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true">
@@ -376,6 +367,10 @@
               <label class="sr-only" for="aiPromptInput">AI message</label>
               <textarea id="aiPromptInput" placeholder="Cast your spell....."></textarea>
               <div class="ai-composer-actions">
+                <div class="composer-mode-group" role="group" aria-label="Assistant mode">
+                  <button class="input-btn secondary composer-mode-btn is-active" id="composerModeAi" type="button" aria-pressed="true">AI</button>
+                  <button class="input-btn secondary composer-mode-btn" id="composerModeCodex" type="button" aria-pressed="false">Codex</button>
+                </div>
                 <input
                   type="file"
                   id="aiMediaInput"
@@ -390,12 +385,21 @@
                   </svg>
                 </button>
                 <span class="file-chip file-chip--ai is-empty" id="aiUploadChip"></span>
+                <button class="input-btn secondary composer-diag-toggle" id="codexDiagToggle" type="button">Diagnostics</button>
                 <button class="input-btn primary" id="sendBtn" type="button">Send</button>
               </div>
             </div>
           </div>
 
           <div class="status" id="status">Ready.</div>
+          <aside class="codex-diag" id="codexDiagPanel" aria-label="Codex diagnostics" hidden>
+            <div class="codex-diag__header">
+              <div class="codex-diag__title">Codex Diagnostics</div>
+              <button class="btn ghost codex-diag__close" id="codexDiagClose" type="button" aria-label="Close Codex diagnostics">Close</button>
+            </div>
+            <div class="codex-diag__meta" id="codexDiagMeta">Waiting for Codex activity...</div>
+            <pre class="codex-diag__body" id="codexDiagBody" aria-live="polite"></pre>
+          </aside>
           <aside class="job-monitor" id="jobMonitor" aria-label="Live job monitor" hidden>
             <div class="job-monitor__header">
               <div class="job-monitor__title">Live Jobs</div>
@@ -533,6 +537,40 @@
                 <div class="modal-actions">
                     <button class="btn ghost" id="projectCreateCancel" type="button">Cancel</button>
                     <button class="btn accent" id="projectCreateSubmit" type="submit">Create Project</button>
+                </div>
+            </form>
+        </div>
+    </div>
+    <div class="modal-backdrop project-manage-backdrop" id="projectManageModal" role="dialog" aria-modal="true" aria-label="Project settings" hidden>
+        <div class="modal project-manage-modal">
+            <div class="modal-header">
+                <div>
+                    <div class="modal-title">Project</div>
+                    <div class="modal-sub">Rename project and manage linked repository status.</div>
+                </div>
+                <button class="btn ghost modal-close" id="projectManageClose" type="button">Close</button>
+            </div>
+            <form class="modal-body project-manage-body" id="projectManageForm">
+                <div class="modal-field">
+                    <label for="projectManageName">Project Name</label>
+                    <input id="projectManageName" type="text" placeholder="Project name" autocomplete="off" />
+                </div>
+                <div class="project-manage-meta" id="projectManageMeta"></div>
+                <div class="project-manage-repo">
+                    <div class="project-manage-repo-head">
+                        <div class="project-manage-repo-title">Repository Status</div>
+                        <div class="project-manage-repo-actions">
+                            <button class="btn ghost" id="projectManageCheckStatus" type="button">Status Check</button>
+                            <button class="btn ghost" id="projectManageResync" type="button">Resync</button>
+                        </div>
+                    </div>
+                    <div class="project-manage-repo-status" id="projectManageRepoStatus">No repository linked to this project.</div>
+                    <pre class="project-manage-repo-diagnostics" id="projectManageRepoDiagnostics"></pre>
+                </div>
+                <div class="project-manage-status" id="projectManageStatus" aria-live="polite"></div>
+                <div class="modal-actions">
+                    <button class="btn ghost" id="projectManageCancel" type="button">Cancel</button>
+                    <button class="btn accent" id="projectManageSave" type="submit">Save</button>
                 </div>
             </form>
         </div>
