@@ -546,7 +546,7 @@
             <div class="modal-header">
                 <div>
                     <div class="modal-title">Project</div>
-                    <div class="modal-sub">Rename project and manage linked repository status.</div>
+                    <div class="modal-sub">Rename project, link/relink repository, and manage status.</div>
                 </div>
                 <button class="btn ghost modal-close" id="projectManageClose" type="button">Close</button>
             </div>
@@ -555,6 +555,15 @@
                     <label for="projectManageName">Project Name</label>
                     <input id="projectManageName" type="text" placeholder="Project name" autocomplete="off" />
                 </div>
+                <div class="modal-field">
+                    <label for="projectManageRepoUrl">GitHub Repository</label>
+                    <input id="projectManageRepoUrl" type="url" placeholder="https://github.com/owner/repo" autocomplete="off" />
+                    <div class="field-note">Link or replace the project repository. Public GitHub repositories are supported.</div>
+                </div>
+                <label class="project-create-toggle" for="projectManageBoards">
+                    <input id="projectManageBoards" type="checkbox" checked />
+                    <span>Create guide boards after repository indexing</span>
+                </label>
                 <div class="project-manage-meta" id="projectManageMeta"></div>
                 <div class="project-manage-repo">
                     <div class="project-manage-repo-head">

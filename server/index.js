@@ -750,6 +750,30 @@ function sanitizeRepositoryMeta(raw, projectId = '') {
   };
 }
 
+function buildInitialRepositoryMeta(projectId, normalizedRepository, options = {}) {
+  const createBoardsRequested = Boolean(options?.createBoardsRequested);
+  return sanitizeRepositoryMeta({
+    ...(normalizedRepository || {}),
+    clonePath: repoCloneDir(projectId),
+    status: 'pending',
+    guideStatus: createBoardsRequested ? 'queued' : 'idle',
+    guideBoardIds: [],
+    indexStatus: createBoardsRequested ? 'queued' : 'idle',
+    indexBoardIds: [],
+    indexDocPath: '',
+    indexDocVersion: '',
+    indexLastStartedAt: null,
+    indexLastCompletedAt: null,
+    indexLastError: '',
+    createBoardsRequested,
+    lastClonedAt: null,
+    lastIndexedAt: null,
+    lastError: '',
+    codexThreadId: '',
+    codexIndexThreadId: ''
+  }, projectId);
+}
+
 function isAllowedRemoteUrl(value) {
   let target = null;
   try {
@@ -2015,26 +2039,7 @@ async function createProject(name, options = {}) {
       if (!normalized) {
         throw new Error('Repository URL must be a valid public GitHub URL.');
       }
-      repository = sanitizeRepositoryMeta({
-        ...normalized,
-        clonePath: repoCloneDir(id),
-        status: 'pending',
-        guideStatus: createBoardsRequested ? 'queued' : 'idle',
-        guideBoardIds: [],
-        indexStatus: createBoardsRequested ? 'queued' : 'idle',
-        indexBoardIds: [],
-        indexDocPath: '',
-        indexDocVersion: '',
-        indexLastStartedAt: null,
-        indexLastCompletedAt: null,
-        indexLastError: '',
-        createBoardsRequested,
-        lastClonedAt: null,
-        lastIndexedAt: null,
-        lastError: '',
-        codexThreadId: '',
-        codexIndexThreadId: ''
-      }, id);
+      repository = buildInitialRepositoryMeta(id, normalized, { createBoardsRequested });
     }
 
     const createdAt = nowTs();
@@ -3294,6 +3299,23 @@ async function patchProjectRepository(projectId, updater) {
       ? updater({ ...currentRepo }, meta)
       : { ...currentRepo, ...(updater || {}) };
     const nextRepo = sanitizeRepositoryMeta(nextRaw, projectId);
+    if (!nextRepo) return null;
+    meta.repository = nextRepo;
+    meta.updatedAt = nowTs();
+    await saveProjectMeta(projectId, meta);
+    await touchProjectIndex(projectId, {
+      updatedAt: meta.updatedAt,
+      repository: nextRepo
+    });
+    return nextRepo;
+  });
+}
+
+async function setProjectRepository(projectId, repository) {
+  return withLocks([`project-${projectId}`], async () => {
+    const meta = await loadProjectMeta(projectId);
+    if (!meta) return null;
+    const nextRepo = sanitizeRepositoryMeta(repository, projectId);
     if (!nextRepo) return null;
     meta.repository = nextRepo;
     meta.updatedAt = nowTs();
@@ -5440,17 +5462,71 @@ async function handleApi(req, res, url) {
       }
       try {
         const body = await readJsonBody(req);
-        const project = await renameProject(projectId, body?.name);
+        const hasName = Object.prototype.hasOwnProperty.call(body || {}, 'name');
+        const hasRepositoryUrl = Object.prototype.hasOwnProperty.call(body || {}, 'repositoryUrl');
+        const hasCreateBoards = Object.prototype.hasOwnProperty.call(body || {}, 'createBoards');
+        if (!hasName && !hasRepositoryUrl) {
+          throw new Error('Provide at least one field to update (name or repositoryUrl).');
+        }
+
+        let project = await loadProjectMeta(projectId);
         if (!project) {
           sendJson(res, 404, { error: 'ProjectNotFound', message: 'Project not found.' });
           return;
         }
+
+        if (hasName) {
+          project = await renameProject(projectId, body?.name);
+          if (!project) {
+            sendJson(res, 404, { error: 'ProjectNotFound', message: 'Project not found.' });
+            return;
+          }
+        }
+
+        let repository = project.repository || null;
+        if (hasRepositoryUrl) {
+          const repositoryUrl = String(body?.repositoryUrl || '').trim();
+          if (!repositoryUrl) {
+            throw new Error('Repository URL must be a valid public GitHub URL.');
+          }
+          const normalized = normalizeGithubRepositoryInput(repositoryUrl);
+          if (!normalized) {
+            throw new Error('Repository URL must be a valid public GitHub URL.');
+          }
+          const existingRepository = sanitizeRepositoryMeta(project.repository, projectId);
+          const createBoardsRequested = hasCreateBoards
+            ? Boolean(body?.createBoards)
+            : existingRepository
+              ? Boolean(existingRepository.createBoardsRequested)
+              : true;
+          const seededRepository = buildInitialRepositoryMeta(projectId, normalized, { createBoardsRequested });
+          repository = await setProjectRepository(projectId, seededRepository);
+          if (!repository) {
+            throw new Error('Unable to link repository for this project.');
+          }
+          enqueueRepositoryJob({
+            projectId,
+            resync: true,
+            reason: 'project-patch-link'
+          });
+        }
+
+        const refreshed = await loadProjectMeta(projectId);
+        const responseProject = refreshed || project;
         sendJson(res, 200, {
           project: {
-            id: project.id,
-            name: project.name,
-            createdAt: project.createdAt,
-            updatedAt: project.updatedAt
+            id: responseProject.id,
+            name: responseProject.name,
+            createdAt: responseProject.createdAt,
+            updatedAt: responseProject.updatedAt,
+            description: responseProject.description || '',
+            publisher: responseProject.publisher || '',
+            publishedAt: responseProject.publishedAt || null,
+            version: responseProject.version || '',
+            coverUrl: responseProject.coverUrl || '',
+            tags: responseProject.tags || [],
+            remote: responseProject.remote || null,
+            repository: responseProject.repository || repository || null
           }
         });
       } catch (err) {

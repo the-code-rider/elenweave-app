@@ -12,7 +12,7 @@ Codex is integrated for project-linked repository assistance (not the generic ca
 
 ## High-level flow
 
-1. User creates a project with an optional GitHub repository URL.
+1. User creates a project and can link/relink a GitHub repository either at create time or later via project update.
 2. Server stores repository metadata on the project and queues a repository sync worker job.
 3. Repository is cloned to local data root under `repos/<projectId>`.
 4. If `createBoards` was requested, server queues a dedicated Codex indexing worker job.
@@ -62,6 +62,9 @@ Project bootstrap:
   - optional body fields:
     - `repositoryUrl` (GitHub URL)
     - `createBoards` (boolean)
+- `PATCH /api/projects/:projectId`
+  - supports rename (`name`) and post-create repository link/relink (`repositoryUrl`, `createBoards`)
+  - link/relink replaces existing repository metadata for the project, resets Codex thread ids, and queues sync/index pipeline
 
 Repository assistant:
 

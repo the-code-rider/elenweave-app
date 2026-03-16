@@ -157,6 +157,8 @@ const els = {
   projectManageCancel: document.getElementById('projectManageCancel'),
   projectManageSave: document.getElementById('projectManageSave'),
   projectManageName: document.getElementById('projectManageName'),
+  projectManageRepoUrl: document.getElementById('projectManageRepoUrl'),
+  projectManageBoards: document.getElementById('projectManageBoards'),
   projectManageMeta: document.getElementById('projectManageMeta'),
   projectManageRepoStatus: document.getElementById('projectManageRepoStatus'),
   projectManageRepoDiagnostics: document.getElementById('projectManageRepoDiagnostics'),
@@ -3878,6 +3880,15 @@ function updateProjectManageControls() {
   if (els.projectManageClose) els.projectManageClose.disabled = busy;
   if (els.projectManageCancel) els.projectManageCancel.disabled = busy;
   if (els.projectManageName) els.projectManageName.disabled = busy;
+  if (els.projectManageRepoUrl) {
+    els.projectManageRepoUrl.disabled = busy || !serverReady;
+    els.projectManageRepoUrl.setAttribute('title', serverReady
+      ? 'Link or replace repository URL'
+      : 'Repository linking requires server mode');
+  }
+  if (els.projectManageBoards) {
+    els.projectManageBoards.disabled = busy || !serverReady;
+  }
 
   if (els.projectManageCheckStatus) {
     els.projectManageCheckStatus.disabled = busy || !serverReady || !hasRepository;
@@ -3905,6 +3916,12 @@ function updateProjectManageControls() {
 function renderProjectManageMeta() {
   const project = getProjectManageProjectEntry();
   if (!project) {
+    if (els.projectManageRepoUrl) {
+      els.projectManageRepoUrl.value = '';
+    }
+    if (els.projectManageBoards) {
+      els.projectManageBoards.checked = true;
+    }
     if (els.projectManageMeta) {
       els.projectManageMeta.textContent = 'Project metadata is unavailable.';
     }
@@ -4000,6 +4017,12 @@ function setProjectManageModalOpen(open, options = {}) {
     projectManageRenameBusy = false;
     projectManageStatusBusy = false;
     projectManageResyncBusy = false;
+    if (els.projectManageRepoUrl) {
+      els.projectManageRepoUrl.value = '';
+    }
+    if (els.projectManageBoards) {
+      els.projectManageBoards.checked = true;
+    }
     setProjectManageStatus('');
     stopProjectManagePolling();
     updateProjectManageControls();
@@ -4025,9 +4048,17 @@ function setProjectManageModalOpen(open, options = {}) {
   if (els.projectManageName) {
     els.projectManageName.value = project.name || 'Untitled Project';
   }
+  if (els.projectManageRepoUrl) {
+    els.projectManageRepoUrl.value = project.repository?.url || '';
+  }
+  if (els.projectManageBoards) {
+    els.projectManageBoards.checked = project.repository
+      ? Boolean(project.repository.createBoardsRequested)
+      : true;
+  }
   setProjectManageStatus(IS_SERVER_MODE && !forceClientMode
     ? ''
-    : 'Repository status actions require server mode.');
+    : 'Repository linking and status actions require server mode.');
   renderProjectManageMeta();
   updateProjectManageControls();
   window.setTimeout(() => {
@@ -4042,18 +4073,74 @@ async function submitProjectManageForm() {
   if (projectManageRenameBusy || projectManageStatusBusy || projectManageResyncBusy) return;
   const id = getProjectManageProjectId();
   if (!id) return;
+  const project = getProjectEntry(id);
+  if (!project) return;
   const nextName = String(els.projectManageName?.value || '').trim();
   if (!nextName) {
     setProjectManageStatus('Project name is required.');
     els.projectManageName?.focus();
     return;
   }
+  const nextRepositoryUrl = String(els.projectManageRepoUrl?.value || '').trim();
+  const createBoards = Boolean(els.projectManageBoards?.checked);
+  const currentName = String(project.name || '').trim();
+  const currentRepositoryUrl = String(project.repository?.url || '').trim();
+  const nameChanged = nextName !== currentName;
+  const repositoryChanged = Boolean(nextRepositoryUrl) && nextRepositoryUrl !== currentRepositoryUrl;
+  if (!nameChanged && !repositoryChanged) {
+    setProjectManageStatus('No project changes to save.');
+    return;
+  }
+
   projectManageRenameBusy = true;
   updateProjectManageControls();
   try {
+    if (repositoryChanged) {
+      if (!(await ensureServerMode())) {
+        setProjectManageStatus('Repository linking requires server mode.');
+        return;
+      }
+      const body = {
+        repositoryUrl: nextRepositoryUrl,
+        createBoards
+      };
+      if (nameChanged) {
+        body.name = nextName;
+      }
+      const response = await apiFetch(`/api/projects/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        body
+      });
+      const refreshedProject = response?.project;
+      if (refreshedProject?.id) {
+        updateProjectIndexEntry(id, mapProjectEntry(refreshedProject));
+        refreshProjectList();
+      } else {
+        await refreshProjectFromServer(id);
+      }
+      setRepoAssistantHealth(id, null);
+      await refreshProjectManageStatus({ force: true, silent: true });
+      setProjectManageStatus('Project saved. Repository sync queued.');
+      const latest = getProjectEntry(id);
+      if (els.projectManageName && latest?.name) {
+        els.projectManageName.value = latest.name;
+      }
+      if (els.projectManageRepoUrl) {
+        els.projectManageRepoUrl.value = latest?.repository?.url || nextRepositoryUrl;
+      }
+      if (els.projectManageBoards) {
+        const nextBoards = latest?.repository
+          ? Boolean(latest.repository.createBoardsRequested)
+          : createBoards;
+        els.projectManageBoards.checked = nextBoards;
+      }
+      renderProjectManageMeta();
+      return;
+    }
+
     const ok = await renameProject(id, nextName);
     if (!ok) {
-      setProjectManageStatus('Rename failed.');
+      setProjectManageStatus('Project rename failed.');
       return;
     }
     const refreshed = getProjectEntry(id);
@@ -4564,8 +4651,20 @@ function refreshProjectList() {
   }
   if (projectManageModalProjectId && els.projectManageModal && !els.projectManageModal.hidden) {
     const managedProject = getProjectEntry(projectManageModalProjectId);
-    if (managedProject && els.projectManageName && !projectManageRenameBusy) {
+    const activeElement = document.activeElement;
+    const editingName = activeElement === els.projectManageName;
+    const editingRepoUrl = activeElement === els.projectManageRepoUrl;
+    const editingBoards = activeElement === els.projectManageBoards;
+    if (managedProject && els.projectManageName && !projectManageRenameBusy && !editingName) {
       els.projectManageName.value = managedProject.name || 'Untitled Project';
+    }
+    if (managedProject && els.projectManageRepoUrl && !projectManageRenameBusy && !editingRepoUrl) {
+      els.projectManageRepoUrl.value = managedProject.repository?.url || '';
+    }
+    if (managedProject && els.projectManageBoards && !projectManageRenameBusy && !editingBoards) {
+      els.projectManageBoards.checked = managedProject.repository
+        ? Boolean(managedProject.repository.createBoardsRequested)
+        : true;
     }
     renderProjectManageMeta();
   }

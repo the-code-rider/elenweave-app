@@ -179,6 +179,22 @@ Native seed folders may include optional `seed.config.json` with read-only defau
 
 When `repositoryUrl` is provided, the server records repository metadata for the project and queues clone/index jobs under `<data-root>/repos/<projectId>`.
 
+`PATCH /api/projects/:projectId` supports rename and post-create repository linking/relinking:
+
+```json
+{
+  "name": "Renamed project",
+  "repositoryUrl": "https://github.com/owner/repo",
+  "createBoards": true
+}
+```
+
+Notes:
+
+- Existing rename-only payloads (`{ "name": "..." }`) are still supported.
+- `repositoryUrl` replaces any existing linked repository and resets Codex thread state for the new repository.
+- Linking/relinking queues repository sync immediately; when `createBoards` is true, indexing/guide board generation is queued.
+
 ### Repository assistant (project scoped)
 
 - `POST /api/projects/:projectId/repository/query` (JSON body: `question`)
