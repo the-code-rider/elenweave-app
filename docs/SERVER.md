@@ -179,6 +179,17 @@ Native seed folders may include optional `seed.config.json` with read-only defau
 
 When `repositoryUrl` is provided, the server records repository metadata for the project and queues clone/index jobs under `<data-root>/repos/<projectId>`.
 
+For local-directory mode, use:
+
+```json
+{
+  "name": "Project name",
+  "repositoryMode": "local",
+  "localDirectoryPath": "C:\\\\path\\\\to\\\\repo",
+  "createBoards": true
+}
+```
+
 `PATCH /api/projects/:projectId` supports rename and post-create repository linking/relinking:
 
 ```json
@@ -189,10 +200,22 @@ When `repositoryUrl` is provided, the server records repository metadata for the
 }
 ```
 
+Local-directory patch example:
+
+```json
+{
+  "repositoryMode": "local",
+  "localDirectoryPath": "C:\\\\path\\\\to\\\\repo",
+  "createBoards": true
+}
+```
+
 Notes:
 
 - Existing rename-only payloads (`{ "name": "..." }`) are still supported.
+- `repositoryMode` supports `github` and `local`.
 - `repositoryUrl` replaces any existing linked repository and resets Codex thread state for the new repository.
+- `localDirectoryPath` links an existing local folder; Codex runs in that directory directly.
 - Linking/relinking queues repository sync immediately; when `createBoards` is true, indexing/guide board generation is queued.
 
 ### Repository assistant (project scoped)

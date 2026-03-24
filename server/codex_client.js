@@ -252,6 +252,45 @@ function normalizeNetworkAccessFlag(value) {
   return false;
 }
 
+function normalizeOptionalNetworkAccessFlag(value) {
+  if (typeof value === 'boolean') return value;
+  const text = String(value || '').trim().toLowerCase();
+  if (!text) return null;
+  if (text === '1' || text === 'true' || text === 'yes' || text === 'on') return true;
+  if (text === '0' || text === 'false' || text === 'no' || text === 'off') return false;
+  return null;
+}
+
+function sanitizeCodexPolicyOverride(value) {
+  if (!value || typeof value !== 'object') return null;
+  const out = {};
+  const model = sanitizeText(value.model, 180);
+  if (model) out.model = model;
+
+  const sandboxMode = String(value.sandboxMode || value.sandbox || '').trim().toLowerCase();
+  if (SANDBOX_VALUES.has(sandboxMode)) out.sandboxMode = sandboxMode;
+
+  const approvalPolicy = String(value.approvalPolicy || value.approval || '').trim().toLowerCase();
+  if (APPROVAL_VALUES.has(approvalPolicy)) out.approvalPolicy = approvalPolicy;
+
+  const modelReasoningEffort = String(
+    value.modelReasoningEffort || value.reasoning || value.reasoningEffort || ''
+  ).trim().toLowerCase();
+  if (REASONING_VALUES.has(modelReasoningEffort)) out.modelReasoningEffort = modelReasoningEffort;
+
+  const webSearchMode = String(value.webSearchMode || value.webSearch || '').trim().toLowerCase();
+  if (WEB_SEARCH_VALUES.has(webSearchMode)) out.webSearchMode = webSearchMode;
+
+  const networkAccessEnabled = normalizeOptionalNetworkAccessFlag(
+    Object.prototype.hasOwnProperty.call(value, 'networkAccessEnabled')
+      ? value.networkAccessEnabled
+      : value.networkAccess
+  );
+  if (networkAccessEnabled != null) out.networkAccessEnabled = networkAccessEnabled;
+
+  return Object.keys(out).length ? out : null;
+}
+
 function extractJsonPayload(text) {
   let raw = String(text || '').trim();
   if (!raw) return null;
@@ -580,17 +619,54 @@ function buildComponentGuidePromptBlock(componentGuideText) {
   ].join('\n');
 }
 
-function buildRepositoryQuestionPrompt({ projectName, repositoryUrl, question, componentGuideText }) {
+function buildRepositoryQuestionPrompt({
+  projectName,
+  repositoryUrl,
+  repositoryLocation,
+  repositoryMode,
+  question,
+  componentGuideText
+}) {
+  const mode = String(repositoryMode || '').trim().toLowerCase() === 'local' ? 'local' : 'github';
+  const location = String(repositoryLocation || repositoryUrl || '').trim() || 'unknown';
   return [
-    'You are a repository assistant operating inside a local Git checkout.',
+    'You are a repository assistant operating inside a local code checkout.',
     'Answer only from code and files available in the current working directory.',
     'If the answer is uncertain or not found, say so explicitly.',
     'Return concise technical answers with concrete file references.',
     'If you suggest or describe Elenweave boards/components, strictly follow the component guide section below.',
     '',
     `Project: ${projectName || 'Untitled Project'}`,
-    `Repository URL: ${repositoryUrl || 'unknown'}`,
+    `Repository Mode: ${mode}`,
+    `Repository Location: ${location}`,
     `Question: ${String(question || '').trim()}`,
+    '',
+    buildComponentGuidePromptBlock(componentGuideText)
+  ].join('\n');
+}
+
+function buildRepositoryWorkPrompt({
+  projectName,
+  repositoryUrl,
+  repositoryLocation,
+  repositoryMode,
+  request,
+  componentGuideText
+}) {
+  const mode = String(repositoryMode || '').trim().toLowerCase() === 'local' ? 'local' : 'github';
+  const location = String(repositoryLocation || repositoryUrl || '').trim() || 'unknown';
+  return [
+    'You are a senior software engineer operating directly in the current working directory.',
+    'Execute the user request end-to-end using available tools.',
+    'Inspect files and run commands as needed, respecting current sandbox/approval policies.',
+    'If work cannot be completed, explain exactly what blocked progress.',
+    'Return a concise implementation summary with concrete file references.',
+    'If you suggest or describe Elenweave boards/components, strictly follow the component guide section below.',
+    '',
+    `Project: ${projectName || 'Untitled Project'}`,
+    `Repository Mode: ${mode}`,
+    `Repository Location: ${location}`,
+    `Work Request: ${String(request || '').trim()}`,
     '',
     buildComponentGuidePromptBlock(componentGuideText)
   ].join('\n');
@@ -698,18 +774,22 @@ const REPOSITORY_INDEX_PROMPT_LINES = [
   '- Do not include commentary outside the JSON.'
 ];
 
-function buildRepositoryIndexPrompt({ projectName, repositoryUrl, componentGuideText }) {
+function buildRepositoryIndexPrompt({ projectName, repositoryUrl, repositoryLocation, repositoryMode, componentGuideText }) {
+  const mode = String(repositoryMode || '').trim().toLowerCase() === 'local' ? 'local' : 'github';
+  const location = String(repositoryLocation || repositoryUrl || '').trim() || 'unknown';
   return [
     ...REPOSITORY_INDEX_PROMPT_LINES,
     '',
     `Project: ${projectName || 'Untitled Project'}`,
-    `Repository URL: ${repositoryUrl || 'unknown'}`,
+    `Repository Mode: ${mode}`,
+    `Repository Location: ${location}`,
     '',
     buildComponentGuidePromptBlock(componentGuideText)
   ].join('\n');
 }
 
-function resolveCodexTuning(model = '') {
+function resolveCodexTuning(model = '', options = {}) {
+  const overrides = sanitizeCodexPolicyOverride(options?.codexPolicy || options?.policy);
   const tuning = {
     sandboxMode: normalizeSandboxMode(process.env.ELENWEAVE_CODEX_SANDBOX_MODE || process.env.ELENWEAVE_CODEX_SANDBOX),
     approvalPolicy: normalizeApprovalMode(process.env.ELENWEAVE_CODEX_APPROVAL_POLICY || process.env.ELENWEAVE_CODEX_APPROVAL),
@@ -717,18 +797,33 @@ function resolveCodexTuning(model = '') {
     webSearchMode: normalizeWebSearchMode(process.env.ELENWEAVE_CODEX_WEB_SEARCH_MODE),
     networkAccessEnabled: normalizeNetworkAccessFlag(process.env.ELENWEAVE_CODEX_NETWORK_ACCESS)
   };
-  const chosenModel = String(model || process.env.ELENWEAVE_CODEX_MODEL || '').trim();
+  const chosenModel = String(
+    overrides?.model
+    || model
+    || process.env.ELENWEAVE_CODEX_MODEL
+    || ''
+  ).trim();
   if (chosenModel) {
     tuning.model = chosenModel;
+  }
+  if (overrides?.sandboxMode) tuning.sandboxMode = normalizeSandboxMode(overrides.sandboxMode);
+  if (overrides?.approvalPolicy) tuning.approvalPolicy = normalizeApprovalMode(overrides.approvalPolicy);
+  if (overrides?.modelReasoningEffort) {
+    tuning.modelReasoningEffort = normalizeReasoningEffort(overrides.modelReasoningEffort);
+  }
+  if (overrides?.webSearchMode) tuning.webSearchMode = normalizeWebSearchMode(overrides.webSearchMode);
+  if (Object.prototype.hasOwnProperty.call(overrides || {}, 'networkAccessEnabled')) {
+    tuning.networkAccessEnabled = Boolean(overrides.networkAccessEnabled);
   }
   return tuning;
 }
 
-function buildThreadOptions(workingDirectory, model = '') {
-  const tuning = resolveCodexTuning(model);
+function buildThreadOptions(workingDirectory, model = '', options = {}) {
+  const tuning = resolveCodexTuning(model, options);
+  const skipGitRepoCheck = Boolean(options?.skipGitRepoCheck);
   const threadOptions = {
     workingDirectory,
-    skipGitRepoCheck: false,
+    skipGitRepoCheck,
     sandboxMode: tuning.sandboxMode,
     approvalPolicy: tuning.approvalPolicy,
     modelReasoningEffort: tuning.modelReasoningEffort,
@@ -922,8 +1017,8 @@ async function runThreadTurn(codex, existingThreadId, threadOptions, prompt, out
   }
 }
 
-export function getCodexTuningSnapshot(model = '') {
-  const tuning = resolveCodexTuning(model);
+export function getCodexTuningSnapshot(model = '', options = {}) {
+  const tuning = resolveCodexTuning(model, options);
   return {
     model: tuning.model || null,
     sandboxMode: tuning.sandboxMode,
@@ -941,7 +1036,7 @@ export function getCodexRuntimeDiagnostics(options = {}) {
     hasApiKey: Boolean(apiKey),
     clientInitialized: false,
     threadIdProvided: Boolean(String(options.threadId || '').trim()),
-    tuning: getCodexTuningSnapshot(options.model),
+    tuning: getCodexTuningSnapshot(options.model, { codexPolicy: options.codexPolicy }),
     ready: false,
     issues: []
   };
@@ -984,11 +1079,66 @@ export async function runRepositoryCodexTurn(options = {}) {
   }
 
   const codex = new Codex({ apiKey });
-  const threadOptions = buildThreadOptions(workingDirectory, options.model);
+  const threadOptions = buildThreadOptions(workingDirectory, options.model, {
+    skipGitRepoCheck: Boolean(options.skipGitRepoCheck),
+    codexPolicy: options.codexPolicy
+  });
   const prompt = buildRepositoryQuestionPrompt({
     projectName: options.projectName,
     repositoryUrl: options.repositoryUrl,
+    repositoryLocation: options.repositoryLocation,
+    repositoryMode: options.repositoryMode,
     question,
+    componentGuideText
+  });
+
+  const existingThreadId = String(options.threadId || '').trim();
+  const { turn, threadId } = await runThreadTurn(
+    codex,
+    existingThreadId,
+    threadOptions,
+    prompt,
+    REPOSITORY_QA_SCHEMA,
+    options.onEvent
+  );
+  const parsed = parseCodexStructuredResponse(turn?.finalResponse || '');
+
+  return {
+    answer: parsed.answer || String(turn?.finalResponse || '').trim(),
+    citations: parsed.citations,
+    threadId: threadId || existingThreadId || ''
+  };
+}
+
+export async function runRepositoryCodexWorkTurn(options = {}) {
+  const apiKey = String(options.apiKey || '').trim();
+  if (!apiKey) {
+    throw new Error('Codex requires an OpenAI API key on the server.');
+  }
+  const workingDirectory = String(options.workingDirectory || '').trim();
+  if (!workingDirectory) {
+    throw new Error('Codex repository working directory is missing.');
+  }
+  const request = String(options.request || '').trim();
+  if (!request) {
+    throw new Error('Work request is empty.');
+  }
+  const componentGuideText = String(options.componentGuideText || '').trim();
+  if (!componentGuideText) {
+    throw new Error('Component guide text is required for Codex work mode.');
+  }
+
+  const codex = new Codex({ apiKey });
+  const threadOptions = buildThreadOptions(workingDirectory, options.model, {
+    skipGitRepoCheck: Boolean(options.skipGitRepoCheck),
+    codexPolicy: options.codexPolicy
+  });
+  const prompt = buildRepositoryWorkPrompt({
+    projectName: options.projectName,
+    repositoryUrl: options.repositoryUrl,
+    repositoryLocation: options.repositoryLocation,
+    repositoryMode: options.repositoryMode,
+    request,
     componentGuideText
   });
 
@@ -1025,10 +1175,15 @@ export async function runRepositoryCodexIndexTurn(options = {}) {
   }
 
   const codex = new Codex({ apiKey });
-  const threadOptions = buildThreadOptions(workingDirectory, options.model);
+  const threadOptions = buildThreadOptions(workingDirectory, options.model, {
+    skipGitRepoCheck: Boolean(options.skipGitRepoCheck),
+    codexPolicy: options.codexPolicy
+  });
   const prompt = buildRepositoryIndexPrompt({
     projectName: options.projectName,
     repositoryUrl: options.repositoryUrl,
+    repositoryLocation: options.repositoryLocation,
+    repositoryMode: options.repositoryMode,
     componentGuideText
   });
   const existingThreadId = String(options.threadId || '').trim();

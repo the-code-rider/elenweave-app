@@ -18,7 +18,7 @@ Codex is integrated for project-linked repository assistance (not the generic ca
 4. If `createBoards` was requested, server queues a dedicated Codex indexing worker job.
 5. Codex indexing generates deep documentation + guide boards and persists index metadata.
 6. User opens Repository Assistant and asks a question.
-7. Server runs Codex query turn against the local clone directory, with thread continuity.
+7. Server runs Codex query turn against the linked working directory (GitHub clone or local directory), with thread continuity.
 8. Server returns answer + citations and persists updated query thread id.
 9. UI also calls the health endpoint to show diagnostics and effective tuning.
 
@@ -26,8 +26,9 @@ Codex is integrated for project-linked repository assistance (not the generic ca
 
 Repository metadata is persisted inside each project record and includes:
 
+- `mode` (`github|local`)
 - `provider`, `owner`, `repo`, `url`, `cloneUrl`
-- `clonePath`, `defaultBranch`
+- `clonePath`, `workingDirectory`, `localDirectoryPath`, `defaultBranch`
 - `status` (`pending|cloning|ready|error`)
 - `guideStatus` (`idle|queued|generating|ready|error`)
 - `guideBoardIds`
@@ -39,15 +40,19 @@ Repository metadata is persisted inside each project record and includes:
 - `lastClonedAt`, `lastIndexedAt`, `lastError`
 - `codexThreadId` (thread continuity anchor)
 - `codexIndexThreadId` (indexing thread continuity anchor)
+- `codexWorkThreadId` (work-mode thread continuity anchor)
+- `codexPolicy` (optional per-project Codex tuning override)
 
 `codexThreadId` is updated after successful query turns and reused on later turns.
 `codexIndexThreadId` is updated after successful indexing turns and reused for later rebuilds.
 
 ## Clone location
 
-Repository clones live under:
+GitHub-mode repository clones live under:
 
 - `<DATA_ROOT>/repos/<projectId>`
+
+Local mode uses the linked absolute `localDirectoryPath` directly (no clone step).
 
 `DATA_ROOT` resolution:
 
@@ -61,16 +66,19 @@ Project bootstrap:
 - `POST /api/projects`
   - optional body fields:
     - `repositoryUrl` (GitHub URL)
+    - `repositoryMode` (`github|local`)
+    - `localDirectoryPath` (absolute local path when `repositoryMode=local`)
     - `createBoards` (boolean)
+    - `codexPolicy` (optional per-project tuning override)
 - `PATCH /api/projects/:projectId`
-  - supports rename (`name`) and post-create repository link/relink (`repositoryUrl`, `createBoards`)
+  - supports rename (`name`) and post-create repository link/relink (`repositoryUrl` or `localDirectoryPath`, `repositoryMode`, `createBoards`, `codexPolicy`)
   - link/relink replaces existing repository metadata for the project, resets Codex thread ids, and queues sync/index pipeline
 
 Repository assistant:
 
 - `POST /api/projects/:projectId/repository/query`
   - body: `{ "question": "..." }`
-  - returns: `{ answer, citations, threadId, repository }`
+  - returns: `{ answer, citations, threadId, responseMode, warning, repository }`
 - `GET /api/projects/:projectId/repository/health`
   - returns diagnostics payload (see below)
 - `POST /api/projects/:projectId/repository/resync`
@@ -189,18 +197,21 @@ Before Codex is invoked, server validates:
 
 - repository is linked
 - repository status is `ready`
-- clone path exists on disk
+- working directory exists on disk
 - OpenAI key is available on server
 
 Then it runs Codex with:
 
-- `workingDirectory = repository.clonePath`
+- `workingDirectory = repository.workingDirectory`
 - `threadId = repository.codexThreadId`
 - resolved model (see precedence below)
 
 Fallback behavior:
 
 - If Codex answer/citations are missing, server falls back to local repository search helpers and synthesizes fallback answer/citations.
+- If Codex returns a policy-blocked response, server falls back to local repository search and returns:
+  - `responseMode: "fallback"`
+  - `warning` describing the fallback reason.
 
 On success:
 
@@ -234,6 +245,7 @@ On query failure:
   - `ready`
   - `issues[]`
 - `codexIndex` diagnostics object (same shape, index-thread context)
+- `effectiveCodexPolicy` (resolved per-project + env effective tuning snapshot)
 - top-level `issues[]` (clone/status/codex combined concerns)
 
 ## Environment variables and config
@@ -300,6 +312,23 @@ These are read in `server/codex_client.js` and mapped into Codex thread options.
 
 Invalid values are normalized to defaults.
 
+### 2b) Per-project policy override (`repository.codexPolicy`)
+
+Project repository metadata can override Codex tuning per project:
+
+- `model`
+- `sandboxMode`
+- `approvalPolicy`
+- `modelReasoningEffort`
+- `webSearchMode`
+- `networkAccessEnabled`
+
+Precedence for runtime tuning:
+
+1. `repository.codexPolicy` (project override)
+2. server-resolved model argument (`ELENWEAVE_CODEX_MODEL` / provider defaults)
+3. Codex env defaults (`ELENWEAVE_CODEX_*`)
+
 ### 3) Config file lookup (for `openaiApiKey` / `openaiModel`)
 
 Server checks config paths in this order:
@@ -314,14 +343,16 @@ Server checks config paths in this order:
 
 Adapter builds thread options as:
 
-- `workingDirectory`: repository clone path
-- `skipGitRepoCheck`: `false`
+- `workingDirectory`: linked repository working directory (clone path for GitHub mode, localDirectoryPath for local mode)
+- `skipGitRepoCheck`: `true` for local mode, `false` for GitHub mode
 - `sandboxMode`: from normalized tuning
 - `approvalPolicy`: from normalized tuning
 - `modelReasoningEffort`: from normalized tuning
 - `webSearchMode`: from normalized tuning
 - `networkAccessEnabled`: from normalized tuning
 - `model`: included when resolved
+
+Values are resolved from env defaults, then overridden by `repository.codexPolicy` when present.
 
 ## UI behavior
 

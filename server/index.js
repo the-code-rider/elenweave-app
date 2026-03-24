@@ -8,7 +8,7 @@ import fs from 'node:fs/promises';
 import { execFile as execFileCb } from 'node:child_process';
 import { promisify } from 'node:util';
 import Database from 'better-sqlite3';
-import { getCodexRuntimeDiagnostics, runRepositoryCodexIndexTurn, runRepositoryCodexTurn } from './codex_client.js';
+import { getCodexRuntimeDiagnostics, runRepositoryCodexIndexTurn, runRepositoryCodexTurn, runRepositoryCodexWorkTurn } from './codex_client.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_DIR = path.resolve(__dirname, '..');
@@ -150,6 +150,10 @@ const REPO_IGNORED_DIRS = new Set([
 const REPOSITORY_STATUS_VALUES = new Set(['pending', 'cloning', 'ready', 'error']);
 const GUIDE_STATUS_VALUES = new Set(['idle', 'queued', 'generating', 'ready', 'error']);
 const REPOSITORY_INDEX_STATUS_VALUES = new Set(['idle', 'queued', 'generating', 'ready', 'error']);
+const CODEX_SANDBOX_VALUES = new Set(['read-only', 'workspace-write', 'danger-full-access']);
+const CODEX_APPROVAL_VALUES = new Set(['never', 'on-request', 'on-failure', 'untrusted']);
+const CODEX_REASONING_VALUES = new Set(['minimal', 'low', 'medium', 'high', 'xhigh']);
+const CODEX_WEB_SEARCH_VALUES = new Set(['disabled', 'cached', 'live']);
 const STOP_WORDS = new Set([
   'the', 'a', 'an', 'to', 'for', 'from', 'with', 'without', 'in', 'on', 'at', 'of', 'is', 'are', 'be',
   'as', 'by', 'or', 'and', 'not', 'it', 'this', 'that', 'these', 'those', 'how', 'what', 'where', 'when',
@@ -663,6 +667,122 @@ function normalizeGuideBoardIds(value) {
   return value.map((id) => String(id || '').trim()).filter((id) => isValidId(id));
 }
 
+function normalizeRepositoryMode(value) {
+  return String(value || '').trim().toLowerCase() === 'local' ? 'local' : 'github';
+}
+
+function normalizeCodexSandboxMode(value) {
+  const mode = String(value || '').trim().toLowerCase();
+  return CODEX_SANDBOX_VALUES.has(mode) ? mode : '';
+}
+
+function normalizeCodexApprovalPolicy(value) {
+  const mode = String(value || '').trim().toLowerCase();
+  return CODEX_APPROVAL_VALUES.has(mode) ? mode : '';
+}
+
+function normalizeCodexReasoningEffort(value) {
+  const mode = String(value || '').trim().toLowerCase();
+  return CODEX_REASONING_VALUES.has(mode) ? mode : '';
+}
+
+function normalizeCodexWebSearchMode(value) {
+  const mode = String(value || '').trim().toLowerCase();
+  return CODEX_WEB_SEARCH_VALUES.has(mode) ? mode : '';
+}
+
+function parseOptionalBooleanValue(value) {
+  if (typeof value === 'boolean') return value;
+  const text = String(value || '').trim().toLowerCase();
+  if (!text) return null;
+  if (text === '1' || text === 'true' || text === 'yes' || text === 'on') return true;
+  if (text === '0' || text === 'false' || text === 'no' || text === 'off') return false;
+  return null;
+}
+
+function sanitizeRepositoryCodexPolicy(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const next = {};
+  const model = String(raw.model || '').trim();
+  if (model) next.model = model.slice(0, 180);
+
+  const sandboxMode = normalizeCodexSandboxMode(raw.sandboxMode || raw.sandbox);
+  if (sandboxMode) next.sandboxMode = sandboxMode;
+
+  const approvalPolicy = normalizeCodexApprovalPolicy(raw.approvalPolicy || raw.approval);
+  if (approvalPolicy) next.approvalPolicy = approvalPolicy;
+
+  const reasoning = normalizeCodexReasoningEffort(
+    raw.modelReasoningEffort || raw.reasoning || raw.reasoningEffort
+  );
+  if (reasoning) next.modelReasoningEffort = reasoning;
+
+  const webSearchMode = normalizeCodexWebSearchMode(raw.webSearchMode || raw.webSearch);
+  if (webSearchMode) next.webSearchMode = webSearchMode;
+
+  const hasNetworkFlag = Object.prototype.hasOwnProperty.call(raw, 'networkAccessEnabled')
+    || Object.prototype.hasOwnProperty.call(raw, 'networkAccess');
+  if (hasNetworkFlag) {
+    const network = parseOptionalBooleanValue(
+      Object.prototype.hasOwnProperty.call(raw, 'networkAccessEnabled')
+        ? raw.networkAccessEnabled
+        : raw.networkAccess
+    );
+    if (network != null) {
+      next.networkAccessEnabled = network;
+    }
+  }
+
+  return Object.keys(next).length ? next : null;
+}
+
+function normalizeLocalDirectoryInput(input) {
+  const raw = String(input || '').trim();
+  if (!raw) return '';
+  if (!path.isAbsolute(raw)) return '';
+  return path.resolve(raw);
+}
+
+async function resolveValidatedLocalDirectoryPath(input) {
+  const resolved = normalizeLocalDirectoryInput(input);
+  if (!resolved) {
+    throw new Error('Local directory path must be an absolute path.');
+  }
+  const stat = await fs.stat(resolved).catch(() => null);
+  if (!stat || !stat.isDirectory()) {
+    throw new Error('Local directory path must exist and be a directory.');
+  }
+  await fs.access(resolved);
+  return resolved;
+}
+
+function isLocalRepositoryEntry(repository) {
+  return normalizeRepositoryMode(repository?.mode || repository?.provider) === 'local';
+}
+
+function resolveRepositoryWorkingDirectory(repository, projectId = '') {
+  if (!repository || typeof repository !== 'object') return '';
+  if (isLocalRepositoryEntry(repository)) {
+    return normalizeLocalDirectoryInput(
+      repository.localDirectoryPath
+      || repository.workingDirectory
+      || repository.clonePath
+      || ''
+    );
+  }
+  const clonePathRaw = String(repository.clonePath || '').trim();
+  if (clonePathRaw) return path.resolve(clonePathRaw);
+  return projectId ? repoCloneDir(projectId) : '';
+}
+
+function formatRepositoryLocationLabel(repository, projectId = '') {
+  if (!repository || typeof repository !== 'object') return '';
+  if (isLocalRepositoryEntry(repository)) {
+    return resolveRepositoryWorkingDirectory(repository, projectId) || '';
+  }
+  return String(repository.url || repository.cloneUrl || '').trim();
+}
+
 function normalizeGithubRepositoryInput(input) {
   const raw = String(input || '').trim();
   if (!raw) return null;
@@ -708,11 +828,8 @@ function normalizeGithubRepositoryInput(input) {
 
 function sanitizeRepositoryMeta(raw, projectId = '') {
   if (!raw || typeof raw !== 'object') return null;
-  const normalized = normalizeGithubRepositoryInput(raw.url || raw.cloneUrl || '');
-  if (!normalized) return null;
+  const mode = normalizeRepositoryMode(raw.mode || raw.provider);
   const safeProjectId = String(projectId || '').trim();
-  const clonePathRaw = String(raw.clonePath || '').trim();
-  const clonePath = clonePathRaw || (safeProjectId ? repoCloneDir(safeProjectId) : '');
   const defaultBranch = String(raw.defaultBranch || '').trim();
   const lastError = String(raw.lastError || raw.indexLastError || '').trim();
   const indexStatus = normalizeRepositoryIndexStatus(raw.indexStatus || raw.guideStatus);
@@ -723,13 +840,63 @@ function sanitizeRepositoryMeta(raw, projectId = '') {
   const indexLastStartedAt = raw.indexLastStartedAt ? Number(raw.indexLastStartedAt) : null;
   const indexLastCompletedAt = raw.indexLastCompletedAt ? Number(raw.indexLastCompletedAt) : null;
   const lastIndexedAt = raw.lastIndexedAt ? Number(raw.lastIndexedAt) : indexLastCompletedAt;
+  const codexPolicy = sanitizeRepositoryCodexPolicy(raw.codexPolicy);
+  if (mode === 'local') {
+    const localDirectoryPath = normalizeLocalDirectoryInput(
+      raw.localDirectoryPath
+      || raw.workingDirectory
+      || raw.clonePath
+      || ''
+    );
+    if (!localDirectoryPath) return null;
+    const hasStatus = Object.prototype.hasOwnProperty.call(raw, 'status');
+    const status = normalizeRepositoryStatus(hasStatus ? raw.status : 'ready');
+    return {
+      mode: 'local',
+      provider: 'local',
+      owner: '',
+      repo: String(raw.repo || path.basename(localDirectoryPath) || '').trim(),
+      url: '',
+      cloneUrl: '',
+      clonePath: localDirectoryPath,
+      workingDirectory: localDirectoryPath,
+      localDirectoryPath,
+      defaultBranch: '',
+      status,
+      guideStatus,
+      guideBoardIds,
+      indexStatus,
+      indexBoardIds,
+      indexDocPath: String(raw.indexDocPath || '').trim(),
+      indexDocVersion: String(raw.indexDocVersion || '').trim(),
+      indexLastStartedAt,
+      indexLastCompletedAt,
+      indexLastError,
+      createBoardsRequested: Boolean(raw.createBoardsRequested),
+      lastClonedAt: raw.lastClonedAt ? Number(raw.lastClonedAt) : null,
+      lastIndexedAt,
+      lastError: lastError || '',
+      codexThreadId: String(raw.codexThreadId || '').trim(),
+      codexIndexThreadId: String(raw.codexIndexThreadId || '').trim(),
+      codexWorkThreadId: String(raw.codexWorkThreadId || '').trim(),
+      codexPolicy
+    };
+  }
+
+  const normalized = normalizeGithubRepositoryInput(raw.url || raw.cloneUrl || '');
+  if (!normalized) return null;
+  const clonePathRaw = String(raw.clonePath || '').trim();
+  const clonePath = clonePathRaw || (safeProjectId ? repoCloneDir(safeProjectId) : '');
   return {
+    mode: 'github',
     provider: normalized.provider,
     owner: normalized.owner,
     repo: normalized.repo,
     url: normalized.url,
     cloneUrl: normalized.cloneUrl,
     clonePath,
+    workingDirectory: clonePath,
+    localDirectoryPath: '',
     defaultBranch,
     status: normalizeRepositoryStatus(raw.status),
     guideStatus,
@@ -746,13 +913,17 @@ function sanitizeRepositoryMeta(raw, projectId = '') {
     lastIndexedAt,
     lastError: lastError || '',
     codexThreadId: String(raw.codexThreadId || '').trim(),
-    codexIndexThreadId: String(raw.codexIndexThreadId || '').trim()
+    codexIndexThreadId: String(raw.codexIndexThreadId || '').trim(),
+    codexWorkThreadId: String(raw.codexWorkThreadId || '').trim(),
+    codexPolicy
   };
 }
 
 function buildInitialRepositoryMeta(projectId, normalizedRepository, options = {}) {
   const createBoardsRequested = Boolean(options?.createBoardsRequested);
+  const codexPolicy = sanitizeRepositoryCodexPolicy(options?.codexPolicy);
   return sanitizeRepositoryMeta({
+    mode: 'github',
     ...(normalizedRepository || {}),
     clonePath: repoCloneDir(projectId),
     status: 'pending',
@@ -770,7 +941,39 @@ function buildInitialRepositoryMeta(projectId, normalizedRepository, options = {
     lastIndexedAt: null,
     lastError: '',
     codexThreadId: '',
-    codexIndexThreadId: ''
+    codexIndexThreadId: '',
+    codexWorkThreadId: '',
+    codexPolicy
+  }, projectId);
+}
+
+function buildInitialLocalRepositoryMeta(projectId, localDirectoryPath, options = {}) {
+  const createBoardsRequested = Boolean(options?.createBoardsRequested);
+  const codexPolicy = sanitizeRepositoryCodexPolicy(options?.codexPolicy);
+  return sanitizeRepositoryMeta({
+    mode: 'local',
+    provider: 'local',
+    localDirectoryPath,
+    workingDirectory: localDirectoryPath,
+    clonePath: localDirectoryPath,
+    status: 'pending',
+    guideStatus: createBoardsRequested ? 'queued' : 'idle',
+    guideBoardIds: [],
+    indexStatus: createBoardsRequested ? 'queued' : 'idle',
+    indexBoardIds: [],
+    indexDocPath: '',
+    indexDocVersion: '',
+    indexLastStartedAt: null,
+    indexLastCompletedAt: null,
+    indexLastError: '',
+    createBoardsRequested,
+    lastClonedAt: null,
+    lastIndexedAt: null,
+    lastError: '',
+    codexThreadId: '',
+    codexIndexThreadId: '',
+    codexWorkThreadId: '',
+    codexPolicy
   }, projectId);
 }
 
@@ -2032,14 +2235,26 @@ async function createProject(name, options = {}) {
     }
 
     const repositoryUrl = String(options?.repositoryUrl || '').trim();
+    const localDirectoryPathRaw = String(options?.localDirectoryPath || '').trim();
+    const repositoryMode = normalizeRepositoryMode(options?.repositoryMode || (localDirectoryPathRaw ? 'local' : 'github'));
     const createBoardsRequested = Boolean(options?.createBoards);
+    const codexPolicy = sanitizeRepositoryCodexPolicy(options?.codexPolicy);
+    if (repositoryUrl && localDirectoryPathRaw) {
+      throw new Error('Provide either repositoryUrl or localDirectoryPath, not both.');
+    }
     let repository = null;
-    if (repositoryUrl) {
+    if (repositoryMode === 'local' || localDirectoryPathRaw) {
+      const validatedLocalPath = await resolveValidatedLocalDirectoryPath(localDirectoryPathRaw);
+      repository = buildInitialLocalRepositoryMeta(id, validatedLocalPath, { createBoardsRequested, codexPolicy });
+      if (!repository) {
+        throw new Error('Local directory path could not be linked.');
+      }
+    } else if (repositoryUrl) {
       const normalized = normalizeGithubRepositoryInput(repositoryUrl);
       if (!normalized) {
         throw new Error('Repository URL must be a valid public GitHub URL.');
       }
-      repository = buildInitialRepositoryMeta(id, normalized, { createBoardsRequested });
+      repository = buildInitialRepositoryMeta(id, normalized, { createBoardsRequested, codexPolicy });
     }
 
     const createdAt = nowTs();
@@ -2126,6 +2341,48 @@ async function deleteProject(projectId) {
 function trimErrorMessage(err) {
   const text = String(err?.message || err || '').trim();
   return text.slice(0, 1200);
+}
+
+function isLoopbackAddress(value) {
+  const raw = String(value || '').trim().toLowerCase();
+  if (!raw) return false;
+  if (raw === '127.0.0.1' || raw === '::1' || raw === '::ffff:127.0.0.1') return true;
+  return false;
+}
+
+function isLoopbackRequest(req) {
+  return isLoopbackAddress(req?.socket?.remoteAddress);
+}
+
+async function pickDirectoryOnServer(options = {}) {
+  const titleRaw = String(options?.title || 'Select Folder').trim();
+  const title = titleRaw.slice(0, 140) || 'Select Folder';
+  const defaultPathRaw = String(options?.defaultPath || '').trim();
+  const defaultPath = defaultPathRaw ? path.resolve(defaultPathRaw) : '';
+  if (process.platform !== 'win32') {
+    throw new Error('Folder picker is currently supported only on Windows server runtime.');
+  }
+  const escapedTitle = title.replace(/'/g, "''");
+  const escapedDefaultPath = defaultPath.replace(/'/g, "''");
+  const scriptParts = [
+    "$ErrorActionPreference='Stop'",
+    'Add-Type -AssemblyName System.Windows.Forms',
+    '$dialog = New-Object System.Windows.Forms.FolderBrowserDialog',
+    `$dialog.Description='${escapedTitle}'`,
+    '$dialog.ShowNewFolderButton=$true'
+  ];
+  if (defaultPath) {
+    scriptParts.push(`if (Test-Path -LiteralPath '${escapedDefaultPath}') { $dialog.SelectedPath='${escapedDefaultPath}' }`);
+  }
+  scriptParts.push('$result = $dialog.ShowDialog()');
+  scriptParts.push("if ($result -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($dialog.SelectedPath) }");
+  const command = scriptParts.join('; ');
+  const result = await execFile('powershell.exe', ['-NoProfile', '-STA', '-Command', command], {
+    windowsHide: true,
+    maxBuffer: 4 * 1024 * 1024,
+    timeout: 10 * 60 * 1000
+  });
+  return String(result?.stdout || '').trim();
 }
 
 async function runGitCommand(args, cwd = null, timeoutMs = 180000) {
@@ -2337,6 +2594,16 @@ function buildRepositoryFallbackAnswer(question, matches) {
     `I found the most relevant repository locations for "${question}":`,
     ...lines
   ].join('\n');
+}
+
+function isPolicyBlockedCodexAnswer(answer) {
+  const text = String(answer || '').trim().toLowerCase();
+  if (!text) return false;
+  if (text.includes('blocked by policy')) return true;
+  if (text.includes('file access/search commands are being blocked by policy')) return true;
+  if (text.includes('cannot inspect any files') && text.includes('blocked by policy')) return true;
+  if (text.includes('can’t inspect any files') && text.includes('blocked by policy')) return true;
+  return false;
 }
 
 function buildGuideBoardPayload(name, sections = []) {
@@ -3341,6 +3608,7 @@ async function processRepositoryJob(job) {
   if (!repository) {
     return { ok: false, skipped: true, error: 'Invalid repository metadata.' };
   }
+  const isLocalMode = isLocalRepositoryEntry(repository);
 
   const shouldSync = Boolean(job?.resync || repository.status === 'pending' || repository.status === 'cloning');
   const shouldQueueIndex = Boolean(
@@ -3365,22 +3633,52 @@ async function processRepositoryJob(job) {
   }
 
   try {
-    repository = await patchProjectRepository(projectId, (current) => ({
-      ...current,
-      clonePath: repoCloneDir(projectId),
-      status: 'cloning',
-      lastError: ''
-    })) || repository;
+    if (isLocalMode) {
+      const localPath = resolveRepositoryWorkingDirectory(repository, projectId);
+      repository = await patchProjectRepository(projectId, (current) => ({
+        ...current,
+        mode: 'local',
+        provider: 'local',
+        clonePath: localPath,
+        workingDirectory: localPath,
+        localDirectoryPath: localPath,
+        status: 'cloning',
+        lastError: ''
+      })) || repository;
 
-    const syncResult = await cloneOrUpdateRepository(projectId, repository);
-    repository = await patchProjectRepository(projectId, (current) => ({
-      ...current,
-      clonePath: syncResult.clonePath,
-      defaultBranch: syncResult.defaultBranch || current.defaultBranch || '',
-      status: 'ready',
-      lastClonedAt: nowTs(),
-      lastError: ''
-    })) || repository;
+      const validatedLocalPath = await resolveValidatedLocalDirectoryPath(localPath);
+      repository = await patchProjectRepository(projectId, (current) => ({
+        ...current,
+        mode: 'local',
+        provider: 'local',
+        clonePath: validatedLocalPath,
+        workingDirectory: validatedLocalPath,
+        localDirectoryPath: validatedLocalPath,
+        defaultBranch: '',
+        status: 'ready',
+        lastClonedAt: nowTs(),
+        lastError: ''
+      })) || repository;
+    } else {
+      repository = await patchProjectRepository(projectId, (current) => ({
+        ...current,
+        clonePath: repoCloneDir(projectId),
+        status: 'cloning',
+        lastError: ''
+      })) || repository;
+
+      const syncResult = await cloneOrUpdateRepository(projectId, repository);
+      repository = await patchProjectRepository(projectId, (current) => ({
+        ...current,
+        clonePath: syncResult.clonePath,
+        workingDirectory: syncResult.clonePath,
+        localDirectoryPath: '',
+        defaultBranch: syncResult.defaultBranch || current.defaultBranch || '',
+        status: 'ready',
+        lastClonedAt: nowTs(),
+        lastError: ''
+      })) || repository;
+    }
 
     if (shouldQueueIndex) {
       repository = await patchProjectRepository(projectId, (current) => ({
@@ -3490,6 +3788,8 @@ async function processCodexIndexJob(job) {
   if (!repository) {
     return { ok: false, skipped: true, error: 'Invalid repository metadata.' };
   }
+  const isLocalMode = isLocalRepositoryEntry(repository);
+  const repositoryLocation = formatRepositoryLocationLabel(repository, projectId);
   const shouldIndex = Boolean(
     job?.force
     || repository.indexStatus === 'queued'
@@ -3506,12 +3806,32 @@ async function processCodexIndexJob(job) {
     }
     return { ok: false, skipped: true, error: `Repository status is "${repository.status || 'pending'}".` };
   }
-  const clonePath = repository.clonePath || repoCloneDir(projectId);
-  const hasClonePath = await fileExists(clonePath);
-  const hasGitDir = hasClonePath ? await fileExists(path.join(clonePath, '.git')) : false;
-  if (!hasClonePath || !hasGitDir) {
-    enqueueRepositoryJob({ projectId, resync: true, reason: 'index-missing-clone' });
-    return { ok: false, skipped: true, error: 'Repository clone is not ready on disk.' };
+  const workingDirectory = resolveRepositoryWorkingDirectory(repository, projectId);
+  let hasWorkingDirectory = await fileExists(workingDirectory);
+  let hasGitDir = false;
+  if (isLocalMode) {
+    try {
+      await resolveValidatedLocalDirectoryPath(workingDirectory);
+      hasWorkingDirectory = true;
+    } catch {
+      hasWorkingDirectory = false;
+    }
+  } else {
+    hasGitDir = hasWorkingDirectory ? await fileExists(path.join(workingDirectory, '.git')) : false;
+  }
+  if (!hasWorkingDirectory || (!isLocalMode && !hasGitDir)) {
+    enqueueRepositoryJob({
+      projectId,
+      resync: true,
+      reason: isLocalMode ? 'index-missing-local-dir' : 'index-missing-clone'
+    });
+    return {
+      ok: false,
+      skipped: true,
+      error: isLocalMode
+        ? 'Local directory is not ready on disk.'
+        : 'Repository clone is not ready on disk.'
+    };
   }
 
   const apiKey = await resolveAiProviderKey('openai');
@@ -3524,6 +3844,7 @@ async function processCodexIndexJob(job) {
     process.env.ELENWEAVE_OPENAI_DEFAULT_MODEL,
     await resolveAiProviderDefaultModel('openai')
   );
+  const codexPolicy = sanitizeRepositoryCodexPolicy(repository.codexPolicy);
   const componentGuideText = await getComponentGuideText();
   if (!String(componentGuideText || '').trim()) {
     const message = componentGuideState.error || 'Component guide is required for Codex indexing.';
@@ -3587,7 +3908,7 @@ async function processCodexIndexJob(job) {
   logDebugEvent('info', 'codex-index', 'start', {
     projectId,
     model,
-    repositoryUrl: repository.url || '',
+    repositoryUrl: repositoryLocation,
     componentGuide: {
       available: Boolean(componentGuideText),
       hash: componentGuideState.hash || '',
@@ -3595,12 +3916,13 @@ async function processCodexIndexJob(job) {
     },
     componentGuideAttached: true,
     threadId: repository.codexIndexThreadId || '',
-    reason: String(job?.reason || '').trim()
+    reason: String(job?.reason || '').trim(),
+    codexPolicy
   });
 
   try {
     setCodexIndexPhase(projectId, 'set-status-generating', {
-      clonePath,
+      workingDirectory,
       threadId: repository.codexIndexThreadId || ''
     });
     repository = await patchProjectRepository(projectId, (current) => ({
@@ -3613,16 +3935,20 @@ async function processCodexIndexJob(job) {
     })) || repository;
     setCodexIndexPhase(projectId, 'codex-turn', {
       model,
-      repositoryUrl: repository.url || '',
+      repositoryUrl: repositoryLocation,
       componentGuideAvailable: Boolean(componentGuideText)
     });
     const codex = await runRepositoryCodexIndexTurn({
       apiKey,
       model,
-      workingDirectory: clonePath,
+      workingDirectory,
       threadId: repository.codexIndexThreadId || '',
       projectName: meta?.name || 'Untitled Project',
       repositoryUrl: repository.url || '',
+      repositoryLocation,
+      repositoryMode: isLocalMode ? 'local' : 'github',
+      skipGitRepoCheck: isLocalMode,
+      codexPolicy,
       componentGuideText,
       onEvent: onCodexTurnEvent
     });
@@ -3639,7 +3965,7 @@ async function processCodexIndexJob(job) {
     const artifacts = await writeRepositoryGuideArtifacts(projectId, markdown);
 
     setCodexIndexPhase(projectId, 'build-guide-boards');
-    const boardSpecs = await buildGuideBoardsFromCodexGuide(guide, repository, { clonePath });
+    const boardSpecs = await buildGuideBoardsFromCodexGuide(guide, repository, { clonePath: workingDirectory });
     logDebugEvent('info', 'codex-index', 'boards-built', {
       projectId,
       boardSpecCount: boardSpecs.length,
@@ -3695,7 +4021,7 @@ async function processCodexIndexJob(job) {
     });
     logDebugEvent('info', 'codex-index', 'finish', {
       projectId,
-      repositoryUrl: repository.url || '',
+      repositoryUrl: repositoryLocation,
       durationMs: nowTs() - codexStart,
       threadId: codexIndexThreadId,
       boardCount: boardIds.length,
@@ -3728,7 +4054,7 @@ async function processCodexIndexJob(job) {
     });
     logDebugEvent('error', 'codex-index', 'fail', {
       projectId,
-      repositoryUrl: repository.url || '',
+      repositoryUrl: repositoryLocation,
       durationMs: nowTs() - codexStart,
       codexEventCount: codexTurnEventCount,
       ...codexErrorDebugPayload(err),
@@ -3842,12 +4168,22 @@ async function answerRepositoryQuestion(project, question) {
   if (!repository) {
     throw new Error('Repository is not linked to this project.');
   }
+  const isLocalMode = isLocalRepositoryEntry(repository);
+  const repositoryLocation = formatRepositoryLocationLabel(repository, project?.id || '');
   if (repository.status !== 'ready') {
     throw new Error('Repository is not ready yet. Wait for clone/index completion.');
   }
-  const clonePath = repository.clonePath || repoCloneDir(project.id);
-  if (!(await fileExists(clonePath))) {
-    throw new Error('Repository clone path is missing on disk.');
+  const workingDirectory = resolveRepositoryWorkingDirectory(repository, project.id);
+  if (!(await fileExists(workingDirectory))) {
+    throw new Error(isLocalMode ? 'Linked local directory is missing on disk.' : 'Repository clone path is missing on disk.');
+  }
+  if (isLocalMode) {
+    await resolveValidatedLocalDirectoryPath(workingDirectory);
+  } else {
+    const hasGitDir = await fileExists(path.join(workingDirectory, '.git'));
+    if (!hasGitDir) {
+      throw new Error('Repository clone path exists but is not a Git repository.');
+    }
   }
   const apiKey = await resolveAiProviderKey('openai');
   if (!apiKey) {
@@ -3859,12 +4195,13 @@ async function answerRepositoryQuestion(project, question) {
     process.env.ELENWEAVE_OPENAI_DEFAULT_MODEL,
     await resolveAiProviderDefaultModel('openai')
   );
+  const codexPolicy = sanitizeRepositoryCodexPolicy(repository.codexPolicy);
   const componentGuideText = await getComponentGuideText();
   if (!String(componentGuideText || '').trim()) {
     const message = componentGuideState.error || 'Component guide is unavailable.';
     logDebugEvent('error', 'codex-query', 'missing-component-guide', {
       projectId: project.id,
-      repositoryUrl: repository.url || '',
+      repositoryUrl: repositoryLocation,
       message,
       componentGuide: {
         available: Boolean(componentGuideState.available),
@@ -3889,7 +4226,7 @@ async function answerRepositoryQuestion(project, question) {
     if (!shouldLog) return;
     logDebugEvent(hasError ? 'warn' : 'debug', 'codex-query', 'turn-event', {
       projectId: project.id,
-      repositoryUrl: repository.url || '',
+      repositoryUrl: repositoryLocation,
       seq: codexTurnEventCount,
       type,
       status,
@@ -3901,7 +4238,7 @@ async function answerRepositoryQuestion(project, question) {
   };
   logDebugEvent('info', 'codex-query', 'start', {
     projectId: project.id,
-    repositoryUrl: repository.url || '',
+    repositoryUrl: repositoryLocation,
     model,
     question: truncateDebugText(question, 500),
     componentGuide: {
@@ -3909,7 +4246,8 @@ async function answerRepositoryQuestion(project, question) {
       hash: componentGuideState.hash || '',
       bytes: componentGuideState.bytes || 0
     },
-    threadId: repository.codexThreadId || ''
+    threadId: repository.codexThreadId || '',
+    codexPolicy
   });
 
   let codexResult = null;
@@ -3917,10 +4255,14 @@ async function answerRepositoryQuestion(project, question) {
     codexResult = await runRepositoryCodexTurn({
       apiKey,
       model,
-      workingDirectory: clonePath,
+      workingDirectory,
       threadId: repository.codexThreadId || '',
       projectName: project?.name || 'Untitled Project',
       repositoryUrl: repository.url || '',
+      repositoryLocation,
+      repositoryMode: isLocalMode ? 'local' : 'github',
+      skipGitRepoCheck: isLocalMode,
+      codexPolicy,
       question,
       componentGuideText,
       onEvent: onCodexTurnEvent
@@ -3928,7 +4270,7 @@ async function answerRepositoryQuestion(project, question) {
   } catch (err) {
     logDebugEvent('error', 'codex-query', 'fail', {
       projectId: project.id,
-      repositoryUrl: repository.url || '',
+      repositoryUrl: repositoryLocation,
       durationMs: nowTs() - codexStart,
       error: trimErrorMessage(err),
       codexEventCount: codexTurnEventCount
@@ -3946,13 +4288,24 @@ async function answerRepositoryQuestion(project, question) {
     })).filter((entry) => entry.file)
     : [];
 
-  if (!answer || !citations.length) {
-    const matches = await searchRepositoryForQuestion(clonePath, question);
-    if (!answer) {
+  let responseMode = 'codex';
+  let warning = '';
+  const policyBlocked = isPolicyBlockedCodexAnswer(answer);
+  const missingAnswer = !answer;
+  const missingCitations = !citations.length;
+  if (missingAnswer || missingCitations || policyBlocked) {
+    const matches = await searchRepositoryForQuestion(workingDirectory, question);
+    if (missingAnswer || policyBlocked) {
       answer = buildRepositoryFallbackAnswer(question, matches);
     }
-    if (!citations.length) {
+    if (missingCitations || policyBlocked) {
       citations = matches;
+    }
+    responseMode = 'fallback';
+    if (policyBlocked) {
+      warning = 'Codex was blocked by policy in this thread. Returned local repository search results instead.';
+    } else if (missingAnswer || missingCitations) {
+      warning = 'Codex returned an incomplete response. Returned local repository search results instead.';
     }
   }
 
@@ -3965,17 +4318,185 @@ async function answerRepositoryQuestion(project, question) {
   }));
   logDebugEvent('info', 'codex-query', 'finish', {
     projectId: project.id,
-    repositoryUrl: repository.url || '',
+    repositoryUrl: repositoryLocation,
     durationMs: nowTs() - codexStart,
     citations: citations.length,
     threadId: nextRepo?.codexThreadId || threadId,
     answerPreview: truncateDebugText(answer, 500),
-    codexEventCount: codexTurnEventCount
+    codexEventCount: codexTurnEventCount,
+    responseMode,
+    warning,
+    policyBlocked
   });
   return {
     answer,
     citations,
-    threadId: nextRepo?.codexThreadId || threadId
+    threadId: nextRepo?.codexThreadId || threadId,
+    responseMode,
+    warning
+  };
+}
+
+function collectChangedFilesFromCodexSummary(summary, collector) {
+  if (!collector || !(collector instanceof Set)) return;
+  const itemType = String(summary?.itemType || '').trim().toLowerCase();
+  if (itemType !== 'file_change') return;
+  const rows = Array.isArray(summary?.changes) ? summary.changes : [];
+  for (const row of rows) {
+    const filePath = String(row?.path || '').trim().replace(/\\/g, '/');
+    if (!filePath) continue;
+    collector.add(filePath);
+    if (collector.size >= 80) break;
+  }
+}
+
+async function answerRepositoryWork(project, request) {
+  const repository = sanitizeRepositoryMeta(project?.repository, project?.id || '');
+  if (!repository) {
+    throw new Error('Repository is not linked to this project.');
+  }
+  const isLocalMode = isLocalRepositoryEntry(repository);
+  if (!isLocalMode) {
+    throw new Error('Work mode is only available for projects linked to a local directory.');
+  }
+  const repositoryLocation = formatRepositoryLocationLabel(repository, project?.id || '');
+  const workingDirectory = resolveRepositoryWorkingDirectory(repository, project.id);
+  if (!workingDirectory) {
+    throw new Error('Local working directory path is missing.');
+  }
+  await resolveValidatedLocalDirectoryPath(workingDirectory);
+
+  const apiKey = await resolveAiProviderKey('openai');
+  if (!apiKey) {
+    throw new Error('Codex SDK requires OPENAI API key in server environment.');
+  }
+  const model = firstNonEmptyString(
+    process.env.ELENWEAVE_CODEX_MODEL,
+    process.env.ELENWEAVE_OPENAI_MODEL,
+    process.env.ELENWEAVE_OPENAI_DEFAULT_MODEL,
+    await resolveAiProviderDefaultModel('openai')
+  );
+  const componentGuideText = await getComponentGuideText();
+  if (!String(componentGuideText || '').trim()) {
+    const message = componentGuideState.error || 'Component guide is unavailable.';
+    logDebugEvent('error', 'codex-work', 'missing-component-guide', {
+      projectId: project.id,
+      repositoryUrl: repositoryLocation,
+      message,
+      componentGuide: {
+        available: Boolean(componentGuideState.available),
+        hash: componentGuideState.hash || '',
+        bytes: componentGuideState.bytes || 0
+      }
+    });
+    throw new Error('Component guide is unavailable. Work mode is disabled until the guide loads.');
+  }
+
+  const workStart = nowTs();
+  let codexTurnEventCount = 0;
+  let codexTurnUpdateCount = 0;
+  const changedFiles = new Set();
+  const onCodexTurnEvent = (event) => {
+    codexTurnEventCount += 1;
+    const summary = event && typeof event === 'object' ? event : {};
+    collectChangedFilesFromCodexSummary(summary, changedFiles);
+    const type = String(summary.type || '').trim();
+    const status = String(summary.status || '').trim().toLowerCase();
+    const hasError = type === 'error' || status === 'failed';
+    const isTerminal = status === 'completed' || status === 'failed';
+    codexTurnUpdateCount += 1;
+    const shouldLog = hasError || isTerminal || codexTurnUpdateCount % 3 === 1;
+    if (!shouldLog) return;
+    logDebugEvent(hasError ? 'warn' : 'debug', 'codex-work', 'turn-event', {
+      projectId: project.id,
+      repositoryUrl: repositoryLocation,
+      seq: codexTurnEventCount,
+      type,
+      status,
+      message: truncateDebugText(summary.message || summary.reason || summary.itemType || '', 500),
+      eventCount: Number(summary.eventCount || 0),
+      toolName: summary.toolName || '',
+      exitCode: summary.exitCode,
+      changedFileCount: changedFiles.size
+    });
+  };
+
+  logDebugEvent('info', 'codex-work', 'start', {
+    projectId: project.id,
+    repositoryUrl: repositoryLocation,
+    model,
+    request: truncateDebugText(request, 500),
+    componentGuide: {
+      available: Boolean(componentGuideText),
+      hash: componentGuideState.hash || '',
+      bytes: componentGuideState.bytes || 0
+    },
+    threadId: repository.codexWorkThreadId || '',
+    codexPolicy
+  });
+
+  let codexResult = null;
+  try {
+    codexResult = await runRepositoryCodexWorkTurn({
+      apiKey,
+      model,
+      workingDirectory,
+      threadId: repository.codexWorkThreadId || '',
+      projectName: project?.name || 'Untitled Project',
+      repositoryUrl: repository.url || '',
+      repositoryLocation,
+      repositoryMode: 'local',
+      skipGitRepoCheck: true,
+      codexPolicy,
+      request,
+      componentGuideText,
+      onEvent: onCodexTurnEvent
+    });
+  } catch (err) {
+    logDebugEvent('error', 'codex-work', 'fail', {
+      projectId: project.id,
+      repositoryUrl: repositoryLocation,
+      durationMs: nowTs() - workStart,
+      error: trimErrorMessage(err),
+      codexEventCount: codexTurnEventCount,
+      changedFileCount: changedFiles.size
+    });
+    throw new Error(`Codex SDK work request failed: ${trimErrorMessage(err) || 'unknown error'}`);
+  }
+
+  const answer = String(codexResult?.answer || '').trim() || 'No answer returned.';
+  const citations = Array.isArray(codexResult?.citations)
+    ? codexResult.citations.map((entry, index) => ({
+      id: index + 1,
+      file: String(entry?.file || '').trim(),
+      line: Number(entry?.line || 0) > 0 ? Number(entry.line) : null,
+      snippet: String(entry?.snippet || '').trim()
+    })).filter((entry) => entry.file)
+    : [];
+  const threadId = String(codexResult?.threadId || repository.codexWorkThreadId || '').trim() || nanoid(24);
+  const nextRepo = await patchProjectRepository(project.id, (current) => ({
+    ...current,
+    codexWorkThreadId: threadId,
+    lastError: ''
+  }));
+
+  const changedFileList = Array.from(changedFiles).slice(0, 40);
+  logDebugEvent('info', 'codex-work', 'finish', {
+    projectId: project.id,
+    repositoryUrl: repositoryLocation,
+    durationMs: nowTs() - workStart,
+    citations: citations.length,
+    threadId: nextRepo?.codexWorkThreadId || threadId,
+    answerPreview: truncateDebugText(answer, 500),
+    codexEventCount: codexTurnEventCount,
+    changedFileCount: changedFileList.length
+  });
+
+  return {
+    answer,
+    citations,
+    changedFiles: changedFileList,
+    threadId: nextRepo?.codexWorkThreadId || threadId
   };
 }
 
@@ -3984,9 +4505,14 @@ async function getRepositoryHealthDiagnostics(project) {
   if (!repository) {
     throw new Error('Repository is not linked to this project.');
   }
-  const clonePath = repository.clonePath || repoCloneDir(project.id);
-  const cloneExists = await fileExists(clonePath);
-  const gitDirExists = cloneExists ? await fileExists(path.join(clonePath, '.git')) : false;
+  const isLocalMode = isLocalRepositoryEntry(repository);
+  const workingDirectory = resolveRepositoryWorkingDirectory(repository, project.id);
+  let cloneExists = await fileExists(workingDirectory);
+  if (isLocalMode) {
+    const localStat = await fs.stat(workingDirectory).catch(() => null);
+    cloneExists = Boolean(localStat && localStat.isDirectory());
+  }
+  const gitDirExists = cloneExists ? await fileExists(path.join(workingDirectory, '.git')) : false;
   const apiKey = await resolveAiProviderKey('openai');
   const model = firstNonEmptyString(
     process.env.ELENWEAVE_CODEX_MODEL,
@@ -3994,24 +4520,27 @@ async function getRepositoryHealthDiagnostics(project) {
     process.env.ELENWEAVE_OPENAI_DEFAULT_MODEL,
     await resolveAiProviderDefaultModel('openai')
   );
+  const codexPolicy = sanitizeRepositoryCodexPolicy(repository.codexPolicy);
 
   const codex = getCodexRuntimeDiagnostics({
     apiKey,
     model,
-    threadId: repository.codexThreadId || ''
+    threadId: repository.codexThreadId || '',
+    codexPolicy
   });
   const codexIndex = getCodexRuntimeDiagnostics({
     apiKey,
     model,
-    threadId: repository.codexIndexThreadId || ''
+    threadId: repository.codexIndexThreadId || '',
+    codexPolicy
   });
 
   const issues = [...(Array.isArray(codex.issues) ? codex.issues : [])];
   issues.push(...(Array.isArray(codexIndex.issues) ? codexIndex.issues : []));
   if (!cloneExists) {
-    issues.push('Repository clone path does not exist yet.');
+    issues.push(isLocalMode ? 'Linked local directory does not exist yet.' : 'Repository clone path does not exist yet.');
   }
-  if (cloneExists && !gitDirExists) {
+  if (!isLocalMode && cloneExists && !gitDirExists) {
     issues.push('Repository clone path exists but is not a Git repository.');
   }
   if (repository.status !== 'ready') {
@@ -4026,7 +4555,7 @@ async function getRepositoryHealthDiagnostics(project) {
     issues.push(`Repository index status is "${repository.indexStatus || 'idle'}".`);
   }
 
-  const ready = repository.status === 'ready' && cloneExists && gitDirExists && codex.ready;
+  const ready = repository.status === 'ready' && cloneExists && (isLocalMode || gitDirExists) && codex.ready;
   const queuedSyncJob = repoQueue.get(project.id) || null;
   const runningSyncForProject = repoWorkerCurrentJob && String(repoWorkerCurrentJob.projectId || '') === String(project.id || '');
   const queuedIndexJob = codexIndexQueue.get(project.id) || null;
@@ -4034,6 +4563,8 @@ async function getRepositoryHealthDiagnostics(project) {
 
   return {
     ready,
+    repositoryMode: isLocalMode ? 'local' : 'github',
+    workingDirectory,
     repositoryStatus: repository.status || 'pending',
     guideStatus: repository.guideStatus || 'idle',
     indexStatus: repository.indexStatus || repository.guideStatus || 'idle',
@@ -4045,10 +4576,11 @@ async function getRepositoryHealthDiagnostics(project) {
     indexLastError: repository.indexLastError || '',
     threadId: repository.codexThreadId || null,
     indexThreadId: repository.codexIndexThreadId || null,
+    workThreadId: repository.codexWorkThreadId || null,
     clone: {
-      path: clonePath,
+      path: workingDirectory,
       exists: cloneExists,
-      gitRepo: gitDirExists
+      gitRepo: isLocalMode ? null : gitDirExists
     },
     worker: {
       workerActive: repoWorkerActive,
@@ -4069,6 +4601,7 @@ async function getRepositoryHealthDiagnostics(project) {
     codex,
     codexIndex,
     componentGuide: snapshotComponentGuideState(),
+    effectiveCodexPolicy: codex?.tuning || null,
     issues
   };
 }
@@ -4699,6 +5232,34 @@ async function handleApi(req, res, url) {
     return;
   }
 
+  if (req.method === 'POST' && url.pathname === '/api/system/pick-directory') {
+    if (!IS_SERVER_RUNTIME) {
+      sendJson(res, 404, { error: 'ApiDisabled', message: 'API routes are disabled in client runtime mode.' });
+      return;
+    }
+    if (!isLoopbackRequest(req)) {
+      sendJson(res, 403, { error: 'Forbidden', message: 'Folder picker is only available from localhost.' });
+      return;
+    }
+    try {
+      const body = await readJsonBody(req);
+      const selectedPath = await pickDirectoryOnServer({
+        title: body?.title,
+        defaultPath: body?.defaultPath
+      });
+      sendJson(res, 200, {
+        path: selectedPath,
+        canceled: !selectedPath
+      });
+    } catch (err) {
+      sendJson(res, 400, {
+        error: 'DirectoryPickerFailed',
+        message: err?.message || 'Folder picker failed.'
+      });
+    }
+    return;
+  }
+
   if (req.method === 'GET' && url.pathname === '/api/search') {
     const rawQuery = String(url.searchParams.get('q') || '').trim();
     if (!rawQuery) {
@@ -5024,8 +5585,17 @@ async function handleApi(req, res, url) {
     try {
       const body = await readJsonBody(req);
       const repositoryUrl = String(body?.repositoryUrl || '').trim();
+      const localDirectoryPath = String(body?.localDirectoryPath || '').trim();
+      const repositoryMode = normalizeRepositoryMode(body?.repositoryMode || (localDirectoryPath ? 'local' : 'github'));
       const createBoards = Boolean(body?.createBoards);
-      const project = await createProject(body?.name, { repositoryUrl, createBoards });
+      const codexPolicy = sanitizeRepositoryCodexPolicy(body?.codexPolicy);
+      const project = await createProject(body?.name, {
+        repositoryUrl,
+        localDirectoryPath,
+        repositoryMode,
+        createBoards,
+        codexPolicy
+      });
       if (project?.id && project?.repository) {
         enqueueRepositoryJob({
           projectId: project.id,
@@ -5049,7 +5619,7 @@ async function handleApi(req, res, url) {
     return;
   }
 
-  const projectRepositoryMatch = url.pathname.match(/^\/api\/projects\/([^/]+)\/repository\/(query|resync|rebuild-guide|health)$/);
+  const projectRepositoryMatch = url.pathname.match(/^\/api\/projects\/([^/]+)\/repository\/(query|work|resync|rebuild-guide|health)$/);
   if (projectRepositoryMatch) {
     const projectId = decodeId(projectRepositoryMatch[1]);
     const action = decodeId(projectRepositoryMatch[2]);
@@ -5105,6 +5675,8 @@ async function handleApi(req, res, url) {
           answer: result.answer,
           citations: result.citations,
           threadId: result.threadId,
+          responseMode: result.responseMode || 'codex',
+          warning: result.warning || '',
           repository: refreshed?.repository || project.repository
         });
       } catch (err) {
@@ -5120,6 +5692,34 @@ async function handleApi(req, res, url) {
 
     if (isReadOnlyProject(projectId)) {
       sendReadOnlyError(res, projectId);
+      return;
+    }
+
+    if (action === 'work') {
+      try {
+        const body = await readJsonBody(req);
+        const request = String(body?.request || body?.question || '').trim();
+        if (!request) {
+          sendJson(res, 400, { error: 'InvalidRequest', message: 'Missing work request.' });
+          return;
+        }
+        const result = await answerRepositoryWork(project, request);
+        const refreshed = await loadProjectMeta(projectId);
+        sendJson(res, 200, {
+          answer: result.answer,
+          citations: result.citations,
+          changedFiles: result.changedFiles,
+          threadId: result.threadId,
+          repository: refreshed?.repository || project.repository
+        });
+      } catch (err) {
+        const message = err?.message || 'Repository work request failed.';
+        await patchProjectRepository(projectId, (current) => ({
+          ...current,
+          lastError: String(message || '').trim()
+        })).catch(() => {});
+        sendJson(res, 400, { error: 'RepositoryWorkFailed', message });
+      }
       return;
     }
 
@@ -5464,9 +6064,15 @@ async function handleApi(req, res, url) {
         const body = await readJsonBody(req);
         const hasName = Object.prototype.hasOwnProperty.call(body || {}, 'name');
         const hasRepositoryUrl = Object.prototype.hasOwnProperty.call(body || {}, 'repositoryUrl');
+        const hasLocalDirectoryPath = Object.prototype.hasOwnProperty.call(body || {}, 'localDirectoryPath');
+        const hasRepositoryMode = Object.prototype.hasOwnProperty.call(body || {}, 'repositoryMode');
         const hasCreateBoards = Object.prototype.hasOwnProperty.call(body || {}, 'createBoards');
-        if (!hasName && !hasRepositoryUrl) {
-          throw new Error('Provide at least one field to update (name or repositoryUrl).');
+        const hasCodexPolicy = Object.prototype.hasOwnProperty.call(body || {}, 'codexPolicy');
+        if (hasRepositoryUrl && hasLocalDirectoryPath) {
+          throw new Error('Provide either repositoryUrl or localDirectoryPath, not both.');
+        }
+        if (!hasName && !hasRepositoryUrl && !hasLocalDirectoryPath && !hasRepositoryMode && !hasCreateBoards && !hasCodexPolicy) {
+          throw new Error('Provide at least one field to update (name, repositoryUrl, localDirectoryPath, createBoards, codexPolicy).');
         }
 
         let project = await loadProjectMeta(projectId);
@@ -5484,7 +6090,37 @@ async function handleApi(req, res, url) {
         }
 
         let repository = project.repository || null;
-        if (hasRepositoryUrl) {
+        const repositoryMode = normalizeRepositoryMode(body?.repositoryMode || (hasLocalDirectoryPath ? 'local' : 'github'));
+        const codexPolicy = hasCodexPolicy ? sanitizeRepositoryCodexPolicy(body?.codexPolicy) : null;
+        let shouldQueueIndex = false;
+        const wantsLocalLink = repositoryMode === 'local' ? hasLocalDirectoryPath || hasRepositoryMode : hasLocalDirectoryPath;
+        const wantsGithubLink = repositoryMode === 'github' && hasRepositoryUrl;
+        if (wantsLocalLink) {
+          const localDirectoryPath = String(body?.localDirectoryPath || '').trim();
+          if (!localDirectoryPath) {
+            throw new Error('Local directory path is required for local repository mode.');
+          }
+          const validatedLocalPath = await resolveValidatedLocalDirectoryPath(localDirectoryPath);
+          const existingRepository = sanitizeRepositoryMeta(project.repository, projectId);
+          const createBoardsRequested = hasCreateBoards
+            ? Boolean(body?.createBoards)
+            : existingRepository
+              ? Boolean(existingRepository.createBoardsRequested)
+              : true;
+          const seededRepository = buildInitialLocalRepositoryMeta(projectId, validatedLocalPath, {
+            createBoardsRequested,
+            codexPolicy: hasCodexPolicy ? codexPolicy : existingRepository?.codexPolicy
+          });
+          repository = await setProjectRepository(projectId, seededRepository);
+          if (!repository) {
+            throw new Error('Unable to link local directory for this project.');
+          }
+          enqueueRepositoryJob({
+            projectId,
+            resync: true,
+            reason: 'project-patch-link-local'
+          });
+        } else if (wantsGithubLink) {
           const repositoryUrl = String(body?.repositoryUrl || '').trim();
           if (!repositoryUrl) {
             throw new Error('Repository URL must be a valid public GitHub URL.');
@@ -5499,7 +6135,10 @@ async function handleApi(req, res, url) {
             : existingRepository
               ? Boolean(existingRepository.createBoardsRequested)
               : true;
-          const seededRepository = buildInitialRepositoryMeta(projectId, normalized, { createBoardsRequested });
+          const seededRepository = buildInitialRepositoryMeta(projectId, normalized, {
+            createBoardsRequested,
+            codexPolicy: hasCodexPolicy ? codexPolicy : existingRepository?.codexPolicy
+          });
           repository = await setProjectRepository(projectId, seededRepository);
           if (!repository) {
             throw new Error('Unable to link repository for this project.');
@@ -5507,7 +6146,44 @@ async function handleApi(req, res, url) {
           enqueueRepositoryJob({
             projectId,
             resync: true,
-            reason: 'project-patch-link'
+            reason: 'project-patch-link-github'
+          });
+        } else if (hasCreateBoards || hasCodexPolicy) {
+          const existingRepository = sanitizeRepositoryMeta(project.repository, projectId);
+          if (!existingRepository) {
+            throw new Error('Link a repository before updating createBoards or codexPolicy.');
+          }
+          const nextCreateBoardsRequested = hasCreateBoards
+            ? Boolean(body?.createBoards)
+            : Boolean(existingRepository.createBoardsRequested);
+          const nextCodexPolicy = hasCodexPolicy ? codexPolicy : existingRepository.codexPolicy;
+          const createBoardsEnabled = !existingRepository.createBoardsRequested && nextCreateBoardsRequested;
+          repository = await patchProjectRepository(projectId, (current) => {
+            const currentStatus = String(current?.status || '').trim().toLowerCase();
+            const shouldQueue = createBoardsEnabled && currentStatus === 'ready';
+            return {
+              ...current,
+              createBoardsRequested: nextCreateBoardsRequested,
+              codexPolicy: nextCodexPolicy,
+              indexStatus: shouldQueue ? 'queued' : current.indexStatus,
+              guideStatus: shouldQueue ? 'queued' : current.guideStatus,
+              indexLastError: shouldQueue ? '' : current.indexLastError,
+              lastError: ''
+            };
+          });
+          if (!repository) {
+            throw new Error('Unable to update repository settings for this project.');
+          }
+          shouldQueueIndex = createBoardsEnabled && repository.status === 'ready';
+        } else if (hasRepositoryMode && !hasRepositoryUrl && !hasLocalDirectoryPath) {
+          throw new Error('Repository mode update requires repositoryUrl or localDirectoryPath.');
+        }
+
+        if (shouldQueueIndex) {
+          enqueueCodexIndexJob({
+            projectId,
+            force: true,
+            reason: 'project-patch-enable-create-boards'
           });
         }
 

@@ -101,6 +101,7 @@ const els = {
   aiUploadChip: document.getElementById('aiUploadChip'),
   composerModeAi: document.getElementById('composerModeAi'),
   composerModeCodex: document.getElementById('composerModeCodex'),
+  composerModeWork: document.getElementById('composerModeWork'),
   composerModeHint: document.getElementById('composerModeHint'),
   codexDiagToggle: document.getElementById('codexDiagToggle'),
   codexDiagPanel: document.getElementById('codexDiagPanel'),
@@ -148,7 +149,12 @@ const els = {
   projectCreateCancel: document.getElementById('projectCreateCancel'),
   projectCreateSubmit: document.getElementById('projectCreateSubmit'),
   projectCreateName: document.getElementById('projectCreateName'),
+  projectCreateRepoMode: document.getElementById('projectCreateRepoMode'),
+  projectCreateRepoUrlField: document.getElementById('projectCreateRepoUrlField'),
   projectCreateRepoUrl: document.getElementById('projectCreateRepoUrl'),
+  projectCreateLocalDirField: document.getElementById('projectCreateLocalDirField'),
+  projectCreateLocalDir: document.getElementById('projectCreateLocalDir'),
+  projectCreateLocalDirBrowse: document.getElementById('projectCreateLocalDirBrowse'),
   projectCreateBoards: document.getElementById('projectCreateBoards'),
   projectCreateStatus: document.getElementById('projectCreateStatus'),
   projectManageModal: document.getElementById('projectManageModal'),
@@ -157,8 +163,19 @@ const els = {
   projectManageCancel: document.getElementById('projectManageCancel'),
   projectManageSave: document.getElementById('projectManageSave'),
   projectManageName: document.getElementById('projectManageName'),
+  projectManageRepoMode: document.getElementById('projectManageRepoMode'),
+  projectManageRepoUrlField: document.getElementById('projectManageRepoUrlField'),
   projectManageRepoUrl: document.getElementById('projectManageRepoUrl'),
+  projectManageLocalDirField: document.getElementById('projectManageLocalDirField'),
+  projectManageLocalDir: document.getElementById('projectManageLocalDir'),
   projectManageBoards: document.getElementById('projectManageBoards'),
+  projectManageCodexPreset: document.getElementById('projectManageCodexPreset'),
+  projectManageCodexModel: document.getElementById('projectManageCodexModel'),
+  projectManageCodexSandbox: document.getElementById('projectManageCodexSandbox'),
+  projectManageCodexApproval: document.getElementById('projectManageCodexApproval'),
+  projectManageCodexReasoning: document.getElementById('projectManageCodexReasoning'),
+  projectManageCodexWebSearch: document.getElementById('projectManageCodexWebSearch'),
+  projectManageCodexNetwork: document.getElementById('projectManageCodexNetwork'),
   projectManageMeta: document.getElementById('projectManageMeta'),
   projectManageRepoStatus: document.getElementById('projectManageRepoStatus'),
   projectManageRepoDiagnostics: document.getElementById('projectManageRepoDiagnostics'),
@@ -209,6 +226,34 @@ const AI_TRANSCRIBE_MODEL = 'whisper-1';
 const AI_ACTIONS_VERSION = 'ew-actions/v1';
 const COMPOSER_MODE_AI = 'ai';
 const COMPOSER_MODE_CODEX = 'codex';
+const COMPOSER_MODE_WORK = 'work';
+const CODEX_POLICY_SANDBOX_VALUES = new Set(['read-only', 'workspace-write', 'danger-full-access']);
+const CODEX_POLICY_APPROVAL_VALUES = new Set(['never', 'on-request', 'on-failure', 'untrusted']);
+const CODEX_POLICY_REASONING_VALUES = new Set(['minimal', 'low', 'medium', 'high', 'xhigh']);
+const CODEX_POLICY_WEB_SEARCH_VALUES = new Set(['disabled', 'cached', 'live']);
+const CODEX_POLICY_PRESETS = Object.freeze({
+  safe: {
+    sandboxMode: 'read-only',
+    approvalPolicy: 'never',
+    modelReasoningEffort: 'medium',
+    webSearchMode: 'disabled',
+    networkAccessEnabled: false
+  },
+  balanced: {
+    sandboxMode: 'workspace-write',
+    approvalPolicy: 'on-request',
+    modelReasoningEffort: 'medium',
+    webSearchMode: 'cached',
+    networkAccessEnabled: false
+  },
+  power: {
+    sandboxMode: 'workspace-write',
+    approvalPolicy: 'on-failure',
+    modelReasoningEffort: 'high',
+    webSearchMode: 'live',
+    networkAccessEnabled: true
+  }
+});
 const AI_HISTORY_KEY = 'aiHistory';
 const AI_HISTORY_LIMIT = 4;
 const AI_HISTORY_TEXT_LIMIT = 1200;
@@ -982,6 +1027,8 @@ let codexDiagProjectId = '';
 let codexDiagLatestTs = 0;
 let codexDiagLogs = [];
 let codexDiagError = '';
+let codexDiagScope = 'codex-query';
+let codexDiagLabel = 'Query Repo';
 let projectManageModalProjectId = '';
 let projectManageRenameBusy = false;
 let projectManageStatusBusy = false;
@@ -1165,6 +1212,13 @@ els.projectCreateForm?.addEventListener('submit', (event) => {
   event.preventDefault();
   void submitProjectCreateForm();
 });
+els.projectCreateRepoMode?.addEventListener('change', () => {
+  syncProjectCreateRepositoryModeUi();
+  updateProjectCreateControls();
+});
+els.projectCreateLocalDirBrowse?.addEventListener('click', () => {
+  void handleProjectCreateLocalDirBrowse();
+});
 els.projectManageClose?.addEventListener('click', () => setProjectManageModalOpen(false));
 els.projectManageCancel?.addEventListener('click', () => setProjectManageModalOpen(false));
 els.projectManageModal?.addEventListener('click', (event) => {
@@ -1175,6 +1229,27 @@ els.projectManageModal?.addEventListener('click', (event) => {
 els.projectManageForm?.addEventListener('submit', (event) => {
   event.preventDefault();
   void submitProjectManageForm();
+});
+els.projectManageRepoMode?.addEventListener('change', () => {
+  syncProjectManageRepositoryModeUi();
+});
+els.projectManageCodexPreset?.addEventListener('change', () => {
+  onProjectManageCodexPresetChange();
+});
+[
+  els.projectManageCodexModel,
+  els.projectManageCodexSandbox,
+  els.projectManageCodexApproval,
+  els.projectManageCodexReasoning,
+  els.projectManageCodexWebSearch,
+  els.projectManageCodexNetwork
+].forEach((input) => {
+  input?.addEventListener('input', () => {
+    onProjectManageCodexAdvancedFieldChange();
+  });
+  input?.addEventListener('change', () => {
+    onProjectManageCodexAdvancedFieldChange();
+  });
 });
 els.projectManageCheckStatus?.addEventListener('click', () => {
   void handleProjectManageStatusCheck();
@@ -1238,6 +1313,9 @@ els.composerModeAi?.addEventListener('click', () => {
 els.composerModeCodex?.addEventListener('click', () => {
   setComposerMode(COMPOSER_MODE_CODEX);
 });
+els.composerModeWork?.addEventListener('click', () => {
+  setComposerMode(COMPOSER_MODE_WORK);
+});
 els.codexDiagToggle?.addEventListener('click', () => {
   setCodexDiagnosticsOpen(!codexDiagOpen);
 });
@@ -1249,7 +1327,7 @@ els.sendBtn?.addEventListener('click', () => {
 });
 els.recordBtn?.addEventListener('click', () => toggleRecording());
 els.aiUploadBtn?.addEventListener('click', () => {
-  if (composerMode === COMPOSER_MODE_CODEX) return;
+  if (composerMode === COMPOSER_MODE_CODEX || composerMode === COMPOSER_MODE_WORK) return;
   els.aiMediaInput?.click();
 });
 els.aiMediaInput?.addEventListener('change', () => {
@@ -1763,7 +1841,7 @@ function renderCodexDiagnosticsPanel() {
     if (!codexDiagOpen) {
       els.codexDiagMeta.textContent = 'Waiting for Codex activity...';
     } else if (codexComposerBusy) {
-      els.codexDiagMeta.textContent = 'Codex query running (live updates every 1s)';
+      els.codexDiagMeta.textContent = `${codexDiagLabel} running (live updates every 1s)`;
     } else if (codexDiagError) {
       els.codexDiagMeta.textContent = `Diagnostics error: ${codexDiagError}`;
     } else {
@@ -1802,7 +1880,7 @@ async function refreshCodexDiagnosticsPanel() {
   try {
     const url = new URL('/api/debug/logs', window.location.origin);
     url.searchParams.set('limit', '120');
-    url.searchParams.set('scope', 'codex-query');
+    url.searchParams.set('scope', codexDiagScope || 'codex-query');
     url.searchParams.set('since', String(codexDiagLatestTs || 0));
     url.searchParams.set('projectId', projectId);
     const payload = await apiFetch(`${url.pathname}${url.search}`);
@@ -1843,12 +1921,21 @@ function setCodexDiagnosticsOpen(open) {
   renderCodexDiagnosticsPanel();
 }
 
-function resetCodexDiagnosticsTrace(projectId = activeProjectId) {
+function resetCodexDiagnosticsTrace(projectId = activeProjectId, scope = 'codex-query', label = 'Query Repo') {
   codexDiagProjectId = String(projectId || '').trim();
+  codexDiagScope = String(scope || 'codex-query').trim() || 'codex-query';
+  codexDiagLabel = String(label || 'Codex').trim() || 'Codex';
   codexDiagLatestTs = 0;
   codexDiagLogs = [];
   codexDiagError = '';
   renderCodexDiagnosticsPanel();
+}
+
+function resolveCodexDiagnosticsPreset() {
+  if (composerMode === COMPOSER_MODE_WORK) {
+    return { scope: 'codex-work', label: 'Work' };
+  }
+  return { scope: 'codex-query', label: 'Query Repo' };
 }
 
 function buildCodexCitationSnippet(citation, index) {
@@ -1859,7 +1946,14 @@ function buildCodexCitationSnippet(citation, index) {
   return snippet ? `${header}\n${snippet}` : `${header}\n// snippet unavailable`;
 }
 
-function addCodexAnswerNetwork({ question, answer, citations = [] }) {
+function addCodexAnswerNetwork({
+  question,
+  answer,
+  citations = [],
+  questionTitle = 'Codex Question',
+  questionHeading = 'Codex Question',
+  answerTitle = 'Codex Answer'
+}) {
   if (!view?.canvas || !view?.graph) {
     return { addedNodes: [], updatedNodes: [], addedEdges: [], updatedEdges: [], errors: ['No active graph.'] };
   }
@@ -1871,7 +1965,9 @@ function addCodexAnswerNetwork({ question, answer, citations = [] }) {
     updatedNodes: [],
     addedEdges: [],
     updatedEdges: [],
-    errors: []
+    errors: [],
+    questionNodeId: '',
+    answerNodeId: ''
   };
   const nowLabel = new Date().toLocaleString();
   const safeAnswer = String(answer || '').trim() || '_No answer returned._';
@@ -1886,8 +1982,8 @@ function addCodexAnswerNetwork({ question, answer, citations = [] }) {
     y: center.y - 120,
     w: 420,
     h: 180,
-    props: { title: `Codex Question (${nowLabel})` },
-    data: { markdown: `### Codex Question\n\n${safeQuestion}` }
+    props: { title: `${questionTitle} (${nowLabel})` },
+    data: { markdown: `### ${questionHeading}\n\n${safeQuestion}` }
   });
   const answerNodeId = view.addNode({
     type: 'html',
@@ -1896,9 +1992,11 @@ function addCodexAnswerNetwork({ question, answer, citations = [] }) {
     y: center.y - 120,
     w: 460,
     h: 280,
-    props: { title: 'Codex Answer' },
+    props: { title: answerTitle },
     data: { markdown: safeAnswer }
   });
+  outcome.questionNodeId = String(questionNodeId || '');
+  outcome.answerNodeId = String(answerNodeId || '');
   if (questionNodeId) outcome.addedNodes.push(questionNodeId);
   if (answerNodeId) outcome.addedNodes.push(answerNodeId);
 
@@ -1948,6 +2046,61 @@ function addCodexAnswerNetwork({ question, answer, citations = [] }) {
   return outcome;
 }
 
+function normalizeCodexChangedFiles(rows) {
+  if (!Array.isArray(rows)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const row of rows) {
+    const file = String(row || '').trim().replace(/\\/g, '/');
+    if (!file) continue;
+    const key = file.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(file);
+    if (out.length >= 24) break;
+  }
+  return out;
+}
+
+function addCodexWorkNetwork({ request, answer, citations = [], changedFiles = [] }) {
+  const outcome = addCodexAnswerNetwork({
+    question: request,
+    answer,
+    citations,
+    questionTitle: 'Work Request',
+    questionHeading: 'Work Request',
+    answerTitle: 'Work Result'
+  });
+  if (!view?.canvas || !view?.graph) return outcome;
+  const answerNodeId = String(outcome.answerNodeId || '').trim();
+  if (!answerNodeId) return outcome;
+
+  const rect = view.canvas.getBoundingClientRect();
+  const center = view.screenToWorld(rect.width / 2, rect.height / 2);
+  const files = normalizeCodexChangedFiles(changedFiles);
+  const markdown = files.length
+    ? ['### Changed Files', '', ...files.map((file) => `- \`${file}\``)].join('\n')
+    : '### Changed Files\n\n_No file changes reported by Codex for this run._';
+  const filesNodeId = view.addNode({
+    type: 'html',
+    component: 'MarkdownBlock',
+    x: center.x + 500,
+    y: center.y - 120,
+    w: 420,
+    h: 260,
+    props: { title: 'Work File Changes' },
+    data: { markdown }
+  });
+  if (filesNodeId) {
+    outcome.addedNodes.push(filesNodeId);
+    const edgeId = view.addEdge(answerNodeId, filesNodeId, { label: 'changed files' });
+    if (edgeId) outcome.addedEdges.push(edgeId);
+  }
+
+  focusOnAiResult(answerNodeId, outcome);
+  return outcome;
+}
+
 async function handleCodexSendFromComposer() {
   if (codexComposerBusy || aiRequestPending) return;
   const state = getCodexComposerState();
@@ -1965,10 +2118,10 @@ async function handleCodexSendFromComposer() {
     return;
   }
 
-  resetCodexDiagnosticsTrace(projectId);
+  resetCodexDiagnosticsTrace(projectId, 'codex-query', 'Query Repo');
   setCodexDiagnosticsOpen(true);
   setCodexComposerBusy(true);
-  setStatus('Asking Codex...', 0);
+  setStatus('Querying repo...', 0);
   try {
     const response = await apiFetch(`/api/projects/${encodeURIComponent(projectId)}/repository/query`, {
       method: 'POST',
@@ -1976,7 +2129,17 @@ async function handleCodexSendFromComposer() {
     });
     const answer = String(response?.answer || '').trim() || 'No answer returned.';
     const citations = Array.isArray(response?.citations) ? response.citations : [];
-    const outcome = addCodexAnswerNetwork({ question, answer, citations });
+    const warning = String(response?.warning || '').trim();
+    const responseMode = String(response?.responseMode || '').trim().toLowerCase() === 'fallback'
+      ? 'fallback'
+      : 'codex';
+    const answerWithWarning = warning ? `${warning}\n\n${answer}` : answer;
+    const outcome = addCodexAnswerNetwork({
+      question,
+      answer: answerWithWarning,
+      citations,
+      answerTitle: responseMode === 'fallback' ? 'Fallback Answer' : 'Codex Answer'
+    });
     if (response?.repository) {
       updateProjectIndexEntry(projectId, {
         repository: normalizeRepositoryEntry(response.repository),
@@ -1991,11 +2154,69 @@ async function handleCodexSendFromComposer() {
     updateSendButton();
     const nodeCount = outcome.addedNodes.length + outcome.updatedNodes.length;
     const edgeCount = outcome.addedEdges.length + outcome.updatedEdges.length;
-    setStatus(`Codex mapped to canvas: ${nodeCount} node${nodeCount === 1 ? '' : 's'}, ${edgeCount} edge${edgeCount === 1 ? '' : 's'}.`, 2600);
+    const summary = `Query Repo mapped to canvas: ${nodeCount} node${nodeCount === 1 ? '' : 's'}, ${edgeCount} edge${edgeCount === 1 ? '' : 's'}.`;
+    setStatus(warning ? `${summary} ${warning}` : summary, warning ? 4200 : 2600);
   } catch (err) {
-    codexDiagError = String(err?.message || 'Codex query failed.').trim();
+    codexDiagError = String(err?.message || 'Query Repo failed.').trim();
     renderCodexDiagnosticsPanel();
-    setStatus('Codex query failed.', 2400);
+    setStatus('Query Repo failed.', 2400);
+  } finally {
+    setCodexComposerBusy(false);
+    await refreshCodexDiagnosticsPanel();
+    stopCodexDiagnosticsPolling();
+    renderCodexDiagnosticsPanel();
+  }
+}
+
+async function handleCodexWorkSendFromComposer() {
+  if (codexComposerBusy || aiRequestPending) return;
+  const state = getCodexWorkComposerState();
+  if (!state.eligible) {
+    setStatus(state.reason || 'Work mode is unavailable for this project.', 2200);
+    updateComposerModeUi();
+    updateSendButton();
+    return;
+  }
+  const request = String(els.aiPromptInput?.value || '').trim();
+  if (!request) return;
+  const projectId = String(state.project?.id || activeProjectId || '').trim();
+  if (!projectId) {
+    setStatus('Select a project first.', 1600);
+    return;
+  }
+
+  resetCodexDiagnosticsTrace(projectId, 'codex-work', 'Work');
+  setCodexDiagnosticsOpen(true);
+  setCodexComposerBusy(true);
+  setStatus('Running work task...', 0);
+  try {
+    const response = await apiFetch(`/api/projects/${encodeURIComponent(projectId)}/repository/work`, {
+      method: 'POST',
+      body: { request }
+    });
+    const answer = String(response?.answer || '').trim() || 'No answer returned.';
+    const citations = Array.isArray(response?.citations) ? response.citations : [];
+    const changedFiles = Array.isArray(response?.changedFiles) ? response.changedFiles : [];
+    const outcome = addCodexWorkNetwork({ request, answer, citations, changedFiles });
+    if (response?.repository) {
+      updateProjectIndexEntry(projectId, {
+        repository: normalizeRepositoryEntry(response.repository),
+        updatedAt: Date.now()
+      });
+      refreshProjectList();
+    } else {
+      await refreshProjectFromServer(projectId);
+    }
+    await refreshRepositoryHealth(projectId);
+    if (els.aiPromptInput) els.aiPromptInput.value = '';
+    updateSendButton();
+    const nodeCount = outcome.addedNodes.length + outcome.updatedNodes.length;
+    const edgeCount = outcome.addedEdges.length + outcome.updatedEdges.length;
+    setStatus(`Work mapped to canvas: ${nodeCount} node${nodeCount === 1 ? '' : 's'}, ${edgeCount} edge${edgeCount === 1 ? '' : 's'}.`, 2600);
+  } catch (err) {
+    codexDiagError = String(err?.message || 'Work task failed.').trim();
+    renderCodexDiagnosticsPanel();
+    setStatus('Work task failed.', 2400);
   } finally {
     setCodexComposerBusy(false);
     await refreshCodexDiagnosticsPanel();
@@ -2007,6 +2228,10 @@ async function handleCodexSendFromComposer() {
 async function handleComposerSend() {
   if (composerMode === COMPOSER_MODE_CODEX) {
     await handleCodexSendFromComposer();
+    return;
+  }
+  if (composerMode === COMPOSER_MODE_WORK) {
+    await handleCodexWorkSendFromComposer();
     return;
   }
   await handleAiSendFromComposer();
@@ -2511,10 +2736,18 @@ function hasAiInput() {
 }
 
 function hasComposerInput() {
-  if (composerMode === COMPOSER_MODE_CODEX) {
+  if (composerMode === COMPOSER_MODE_CODEX || composerMode === COMPOSER_MODE_WORK) {
     return Boolean(String(els.aiPromptInput?.value || '').trim());
   }
   return hasAiInput();
+}
+
+function getRepositoryMode(repository) {
+  return String(repository?.mode || repository?.provider || '').trim().toLowerCase() === 'local' ? 'local' : 'github';
+}
+
+function getRepositoryLocalDirectory(repository) {
+  return String(repository?.localDirectoryPath || repository?.workingDirectory || repository?.clonePath || '').trim();
 }
 
 function getCodexComposerState(projectId = activeProjectId) {
@@ -2526,18 +2759,18 @@ function getCodexComposerState(projectId = activeProjectId) {
     health: null
   };
   if (!IS_SERVER_MODE || forceClientMode) {
-    state.reason = 'Codex mode requires server mode.';
+    state.reason = 'Query Repo requires server mode.';
     return state;
   }
   const project = getProjectEntry(projectId);
   if (!project) {
-    state.reason = 'Select a project to use Codex.';
+    state.reason = 'Select a project to use Query Repo.';
     return state;
   }
   state.project = project;
   const repository = project.repository || null;
   if (!repository) {
-    state.reason = 'Link a repository to this project to enable Codex.';
+    state.reason = 'Link a repository to this project to enable Query Repo.';
     return state;
   }
   state.repository = repository;
@@ -2557,7 +2790,51 @@ function getCodexComposerState(projectId = activeProjectId) {
     return state;
   }
   state.eligible = true;
-  state.reason = 'Codex is ready.';
+  state.reason = 'Query Repo is ready.';
+  return state;
+}
+
+function getCodexWorkComposerState(projectId = activeProjectId) {
+  const state = {
+    eligible: false,
+    reason: '',
+    project: null,
+    repository: null,
+    health: null
+  };
+  if (!IS_SERVER_MODE || forceClientMode) {
+    state.reason = 'Work mode requires server mode.';
+    return state;
+  }
+  const project = getProjectEntry(projectId);
+  if (!project) {
+    state.reason = 'Select a project to use Work mode.';
+    return state;
+  }
+  state.project = project;
+  const repository = project.repository || null;
+  if (!repository) {
+    state.reason = 'Link a local directory to this project to enable Work.';
+    return state;
+  }
+  state.repository = repository;
+  if (getRepositoryMode(repository) !== 'local') {
+    state.reason = 'Work mode requires a linked local directory.';
+    return state;
+  }
+  const localDirectory = getRepositoryLocalDirectory(repository);
+  if (!localDirectory) {
+    state.reason = 'Linked local directory path is missing.';
+    return state;
+  }
+  const health = getRepoAssistantHealth(project.id);
+  state.health = health;
+  if (health?.clone && health.clone.exists === false) {
+    state.reason = 'Linked local directory is missing on disk.';
+    return state;
+  }
+  state.eligible = true;
+  state.reason = 'Work mode is ready.';
   return state;
 }
 
@@ -2574,6 +2851,19 @@ function ensureCodexComposerHealth(projectId = activeProjectId) {
   });
 }
 
+function ensureCodexWorkHealth(projectId = activeProjectId) {
+  const project = getProjectEntry(projectId);
+  const repository = project?.repository || null;
+  if (!project?.id || !repository) return;
+  if (getRepositoryMode(repository) !== 'local') return;
+  if (getRepoAssistantHealth(project.id)) return;
+  if (repoAssistantHealthBusy) return;
+  void refreshRepositoryHealth(project.id).then(() => {
+    updateComposerModeUi();
+    updateSendButton();
+  });
+}
+
 function clearAiComposerAttachment() {
   if (els.aiMediaInput) {
     els.aiMediaInput.value = '';
@@ -2582,7 +2872,9 @@ function clearAiComposerAttachment() {
 }
 
 function setComposerMode(mode, options = {}) {
-  const next = mode === COMPOSER_MODE_CODEX ? COMPOSER_MODE_CODEX : COMPOSER_MODE_AI;
+  const next = mode === COMPOSER_MODE_CODEX || mode === COMPOSER_MODE_WORK
+    ? mode
+    : COMPOSER_MODE_AI;
   if (next === COMPOSER_MODE_CODEX) {
     const state = getCodexComposerState();
     if (!state.eligible) {
@@ -2592,6 +2884,19 @@ function setComposerMode(mode, options = {}) {
       }
     } else {
       composerMode = COMPOSER_MODE_CODEX;
+      resetCodexDiagnosticsTrace(activeProjectId, 'codex-query', 'Query Repo');
+      clearAiComposerAttachment();
+    }
+  } else if (next === COMPOSER_MODE_WORK) {
+    const state = getCodexWorkComposerState();
+    if (!state.eligible) {
+      composerMode = COMPOSER_MODE_AI;
+      if (!options.silent && state.reason) {
+        setStatus(state.reason, 1800);
+      }
+    } else {
+      composerMode = COMPOSER_MODE_WORK;
+      resetCodexDiagnosticsTrace(activeProjectId, 'codex-work', 'Work');
       clearAiComposerAttachment();
     }
   } else {
@@ -2615,11 +2920,18 @@ function setCodexComposerBusy(active) {
 }
 
 function updateComposerModeUi() {
-  const state = getCodexComposerState();
-  if (state.repository && state.repository.status === 'ready' && !state.health) {
-    ensureCodexComposerHealth(state.project?.id || activeProjectId);
+  const queryState = getCodexComposerState();
+  const workState = getCodexWorkComposerState();
+  if (queryState.repository && queryState.repository.status === 'ready' && !queryState.health) {
+    ensureCodexComposerHealth(queryState.project?.id || activeProjectId);
   }
-  if (composerMode === COMPOSER_MODE_CODEX && !state.eligible && !codexComposerBusy) {
+  if (workState.repository && !workState.health) {
+    ensureCodexWorkHealth(workState.project?.id || activeProjectId);
+  }
+  if (composerMode === COMPOSER_MODE_CODEX && !queryState.eligible && !codexComposerBusy) {
+    composerMode = COMPOSER_MODE_AI;
+  }
+  if (composerMode === COMPOSER_MODE_WORK && !workState.eligible && !codexComposerBusy) {
     composerMode = COMPOSER_MODE_AI;
   }
 
@@ -2632,34 +2944,56 @@ function updateComposerModeUi() {
     const active = composerMode === COMPOSER_MODE_CODEX;
     els.composerModeCodex.classList.toggle('is-active', active);
     els.composerModeCodex.setAttribute('aria-pressed', active ? 'true' : 'false');
-    els.composerModeCodex.disabled = !state.eligible;
-    els.composerModeCodex.setAttribute('title', state.eligible ? 'Ask repository questions with Codex' : (state.reason || 'Codex unavailable'));
+    els.composerModeCodex.disabled = !queryState.eligible;
+    els.composerModeCodex.setAttribute('title', queryState.eligible
+      ? 'Query linked repository with Codex'
+      : (queryState.reason || 'Query Repo unavailable'));
+  }
+  if (els.composerModeWork) {
+    const active = composerMode === COMPOSER_MODE_WORK;
+    els.composerModeWork.classList.toggle('is-active', active);
+    els.composerModeWork.setAttribute('aria-pressed', active ? 'true' : 'false');
+    els.composerModeWork.disabled = !workState.eligible;
+    els.composerModeWork.setAttribute('title', workState.eligible
+      ? 'Run Codex work tasks in linked local directory'
+      : (workState.reason || 'Work mode unavailable'));
   }
   if (els.composerModeHint) {
-    if (composerMode === COMPOSER_MODE_CODEX && state.eligible) {
-      const repoLabel = state.repository?.owner && state.repository?.repo
-        ? `${state.repository.owner}/${state.repository.repo}`
-        : (state.repository?.url || 'repository');
-      els.composerModeHint.textContent = `Codex mode -> ${repoLabel}`;
-    } else if (!state.eligible && state.reason) {
-      els.composerModeHint.textContent = state.reason;
+    if (composerMode === COMPOSER_MODE_CODEX && queryState.eligible) {
+      const repoMode = getRepositoryMode(queryState.repository);
+      const repoLabel = repoMode === 'local'
+        ? (getRepositoryLocalDirectory(queryState.repository) || 'local directory')
+        : (queryState.repository?.owner && queryState.repository?.repo
+          ? `${queryState.repository.owner}/${queryState.repository.repo}`
+          : (queryState.repository?.url || 'repository'));
+      els.composerModeHint.textContent = `Query Repo -> ${repoLabel}`;
+    } else if (composerMode === COMPOSER_MODE_WORK && workState.eligible) {
+      els.composerModeHint.textContent = `Work dir -> ${getRepositoryLocalDirectory(workState.repository) || 'local directory'}`;
+    } else if (composerMode === COMPOSER_MODE_WORK && workState.reason) {
+      els.composerModeHint.textContent = workState.reason;
+    } else if (composerMode === COMPOSER_MODE_CODEX && queryState.reason) {
+      els.composerModeHint.textContent = queryState.reason;
     } else {
-      els.composerModeHint.textContent = 'AI mode';
+      els.composerModeHint.textContent = 'Board AI mode';
     }
   }
 
-  const inCodexMode = composerMode === COMPOSER_MODE_CODEX;
+  const inCodexMode = composerMode === COMPOSER_MODE_CODEX || composerMode === COMPOSER_MODE_WORK;
   if (els.aiPromptInput) {
-    els.aiPromptInput.placeholder = inCodexMode
-      ? 'Ask Codex about architecture, data flow, files, APIs, and symbols...'
-      : 'Cast your spell.....';
+    if (composerMode === COMPOSER_MODE_CODEX) {
+      els.aiPromptInput.placeholder = 'Query repository architecture, data flow, files, APIs, and symbols...';
+    } else if (composerMode === COMPOSER_MODE_WORK) {
+      els.aiPromptInput.placeholder = 'Describe the coding task to execute in the linked local directory...';
+    } else {
+      els.aiPromptInput.placeholder = 'Cast your spell.....';
+    }
   }
   if (els.aiUploadBtn) {
     els.aiUploadBtn.disabled = inCodexMode || aiRequestPending || codexComposerBusy;
-    els.aiUploadBtn.setAttribute('title', inCodexMode ? 'Attachments are disabled in Codex mode' : 'Upload file');
+    els.aiUploadBtn.setAttribute('title', inCodexMode ? 'Attachments are disabled in Query Repo/Work modes' : 'Upload file');
   }
   if (els.codexDiagToggle) {
-    els.codexDiagToggle.disabled = !state.project;
+    els.codexDiagToggle.disabled = !queryState.project && !workState.project;
     els.codexDiagToggle.textContent = codexDiagOpen ? 'Hide Diagnostics' : 'Diagnostics';
     els.codexDiagToggle.setAttribute('aria-pressed', codexDiagOpen ? 'true' : 'false');
   }
@@ -2710,8 +3044,18 @@ function updateAiSendButton() {
       ensureCodexComposerHealth(state.project?.id || activeProjectId);
     }
     const question = String(els.aiPromptInput?.value || '').trim();
-    els.sendBtn.textContent = codexComposerBusy ? 'Asking...' : 'Ask Codex';
+    els.sendBtn.textContent = codexComposerBusy ? 'Querying...' : 'Query Repo';
     els.sendBtn.disabled = aiRequestPending || codexComposerBusy || !state.eligible || !question;
+    return;
+  }
+  if (composerMode === COMPOSER_MODE_WORK) {
+    const state = getCodexWorkComposerState();
+    if (state.repository && !state.health) {
+      ensureCodexWorkHealth(state.project?.id || activeProjectId);
+    }
+    const request = String(els.aiPromptInput?.value || '').trim();
+    els.sendBtn.textContent = codexComposerBusy ? 'Working...' : 'Run Work';
+    els.sendBtn.disabled = aiRequestPending || codexComposerBusy || !state.eligible || !request;
     return;
   }
   const followUpNode = getAiFollowUpNode();
@@ -3325,8 +3669,8 @@ function setAiComposerMediaFile(file) {
   }
   if (els.aiUploadBtn) {
     els.aiUploadBtn.classList.toggle('has-file', Boolean(aiComposerMediaFile));
-    if (composerMode === COMPOSER_MODE_CODEX) {
-      els.aiUploadBtn.title = 'Attachments are disabled in Codex mode';
+    if (composerMode === COMPOSER_MODE_CODEX || composerMode === COMPOSER_MODE_WORK) {
+      els.aiUploadBtn.title = 'Attachments are disabled in Query Repo/Work modes';
     } else {
       els.aiUploadBtn.title = aiComposerMediaFile ? aiComposerMediaFile.name : 'Upload file';
     }
@@ -3763,8 +4107,65 @@ function setProjectCreateStatus(message = '') {
   els.projectCreateStatus.textContent = String(message || '').trim();
 }
 
-function setProjectCreateBusyState(busy) {
-  projectCreateBusy = Boolean(busy);
+function getProjectCreateRepositoryMode() {
+  return normalizeProjectRepoModeValue(els.projectCreateRepoMode?.value || 'github');
+}
+
+function syncProjectCreateRepositoryModeUi() {
+  const mode = getProjectCreateRepositoryMode();
+  if (els.projectCreateRepoUrlField) {
+    els.projectCreateRepoUrlField.hidden = mode !== 'github';
+  }
+  if (els.projectCreateLocalDirField) {
+    els.projectCreateLocalDirField.hidden = mode !== 'local';
+  }
+}
+
+function canUseDesktopDirectoryPicker() {
+  return isDesktopBridgeAvailable() && typeof DESKTOP_BRIDGE.pickDirectory === 'function';
+}
+
+function canUseServerDirectoryPicker() {
+  return IS_SERVER_MODE && !forceClientMode;
+}
+
+async function pickDirectoryViaDesktop(options = {}) {
+  if (!canUseDesktopDirectoryPicker()) {
+    throw new Error('Desktop folder picker is unavailable.');
+  }
+  const payload = options && typeof options === 'object' ? options : {};
+  const result = await DESKTOP_BRIDGE.pickDirectory(payload);
+  const selectedPath = typeof result === 'string'
+    ? String(result || '').trim()
+    : String(result?.path || result?.directoryPath || '').trim();
+  return selectedPath;
+}
+
+async function pickDirectoryViaServer(options = {}) {
+  if (!canUseServerDirectoryPicker()) {
+    throw new Error('Server folder picker is unavailable.');
+  }
+  const payload = options && typeof options === 'object' ? options : {};
+  const result = await apiFetch('/api/system/pick-directory', {
+    method: 'POST',
+    body: payload
+  });
+  const selectedPath = String(result?.path || result?.directoryPath || '').trim();
+  if (!selectedPath) return '';
+  return selectedPath;
+}
+
+async function pickDirectoryForProjectCreate(options = {}) {
+  if (canUseDesktopDirectoryPicker()) {
+    return pickDirectoryViaDesktop(options);
+  }
+  return pickDirectoryViaServer(options);
+}
+
+function updateProjectCreateControls() {
+  syncProjectCreateRepositoryModeUi();
+  const serverReady = IS_SERVER_MODE && !forceClientMode;
+  const mode = getProjectCreateRepositoryMode();
   if (els.projectCreateSubmit) {
     els.projectCreateSubmit.disabled = projectCreateBusy;
     els.projectCreateSubmit.textContent = projectCreateBusy ? 'Creating...' : 'Create Project';
@@ -3772,8 +4173,37 @@ function setProjectCreateBusyState(busy) {
   if (els.projectCreateClose) els.projectCreateClose.disabled = projectCreateBusy;
   if (els.projectCreateCancel) els.projectCreateCancel.disabled = projectCreateBusy;
   if (els.projectCreateName) els.projectCreateName.disabled = projectCreateBusy;
-  if (els.projectCreateRepoUrl) els.projectCreateRepoUrl.disabled = projectCreateBusy;
-  if (els.projectCreateBoards) els.projectCreateBoards.disabled = projectCreateBusy;
+  if (els.projectCreateRepoMode) {
+    els.projectCreateRepoMode.disabled = projectCreateBusy || !serverReady;
+  }
+  if (els.projectCreateRepoUrl) {
+    els.projectCreateRepoUrl.disabled = projectCreateBusy || !serverReady || mode !== 'github';
+    els.projectCreateRepoUrl.setAttribute('title', serverReady
+      ? 'Optional GitHub repository URL'
+      : 'Repository linking requires server mode');
+  }
+  if (els.projectCreateLocalDir) {
+    els.projectCreateLocalDir.disabled = projectCreateBusy || !serverReady || mode !== 'local';
+    els.projectCreateLocalDir.setAttribute('title', serverReady
+      ? 'Local working directory path on the server machine'
+      : 'Repository linking requires server mode');
+  }
+  if (els.projectCreateLocalDirBrowse) {
+    const canBrowse = !projectCreateBusy && serverReady && mode === 'local'
+      && (canUseDesktopDirectoryPicker() || canUseServerDirectoryPicker());
+    els.projectCreateLocalDirBrowse.disabled = !canBrowse;
+    els.projectCreateLocalDirBrowse.setAttribute('title', canBrowse
+      ? 'Browse and select a local folder'
+      : 'Folder picker requires server mode (desktop or local server)');
+  }
+  if (els.projectCreateBoards) {
+    els.projectCreateBoards.disabled = projectCreateBusy || !serverReady;
+  }
+}
+
+function setProjectCreateBusyState(busy) {
+  projectCreateBusy = Boolean(busy);
+  updateProjectCreateControls();
 }
 
 function nextProjectDefaultName() {
@@ -3786,27 +4216,72 @@ function setProjectCreateModalOpen(open) {
   const isOpen = Boolean(open);
   els.projectCreateModal.hidden = !isOpen;
   if (!isOpen) {
+    if (els.projectCreateRepoMode) {
+      els.projectCreateRepoMode.value = 'github';
+    }
+    if (els.projectCreateRepoUrl) {
+      els.projectCreateRepoUrl.value = '';
+    }
+    if (els.projectCreateLocalDir) {
+      els.projectCreateLocalDir.value = '';
+    }
+    if (els.projectCreateBoards) {
+      els.projectCreateBoards.checked = true;
+    }
     setProjectCreateBusyState(false);
+    syncProjectCreateRepositoryModeUi();
     setProjectCreateStatus('');
     return;
   }
   setProjectCreateBusyState(false);
   setProjectCreateStatus(IS_SERVER_MODE && !forceClientMode
     ? ''
-    : 'Server mode is required for repository clone and guide generation.');
+    : 'Server mode is required for repository linking and guide generation.');
   if (els.projectCreateName) {
     els.projectCreateName.value = nextProjectDefaultName();
+  }
+  if (els.projectCreateRepoMode) {
+    els.projectCreateRepoMode.value = 'github';
   }
   if (els.projectCreateRepoUrl) {
     els.projectCreateRepoUrl.value = '';
   }
+  if (els.projectCreateLocalDir) {
+    els.projectCreateLocalDir.value = '';
+  }
   if (els.projectCreateBoards) {
     els.projectCreateBoards.checked = true;
   }
+  syncProjectCreateRepositoryModeUi();
+  updateProjectCreateControls();
   window.setTimeout(() => {
     els.projectCreateName?.focus();
     els.projectCreateName?.select();
   }, 0);
+}
+
+async function handleProjectCreateLocalDirBrowse() {
+  if (projectCreateBusy) return;
+  const currentPath = String(els.projectCreateLocalDir?.value || '').trim();
+  try {
+    const selectedPath = await pickDirectoryForProjectCreate({
+      title: 'Select Local Repository Directory',
+      defaultPath: currentPath || undefined
+    });
+    if (!selectedPath) return;
+    if (els.projectCreateRepoMode) {
+      els.projectCreateRepoMode.value = 'local';
+    }
+    if (els.projectCreateLocalDir) {
+      els.projectCreateLocalDir.value = selectedPath;
+      els.projectCreateLocalDir.focus();
+    }
+    syncProjectCreateRepositoryModeUi();
+    updateProjectCreateControls();
+    setProjectCreateStatus('Local directory selected.');
+  } catch (err) {
+    setProjectCreateStatus(`Folder picker failed: ${err?.message || 'unknown error'}`);
+  }
 }
 
 async function submitProjectCreateForm() {
@@ -3817,13 +4292,25 @@ async function submitProjectCreateForm() {
     els.projectCreateName?.focus();
     return;
   }
+  const repositoryMode = getProjectCreateRepositoryMode();
   const repositoryUrl = String(els.projectCreateRepoUrl?.value || '').trim();
+  const localDirectoryPath = String(els.projectCreateLocalDir?.value || '').trim();
+  if (repositoryMode === 'local' && !localDirectoryPath) {
+    setProjectCreateStatus('Local directory path is required for local repository mode.');
+    els.projectCreateLocalDir?.focus();
+    return;
+  }
   const createBoards = Boolean(els.projectCreateBoards?.checked);
+  const hasRepositoryLink = repositoryMode === 'local'
+    ? Boolean(localDirectoryPath)
+    : Boolean(repositoryUrl);
   setProjectCreateBusyState(true);
-  setProjectCreateStatus(repositoryUrl ? 'Creating project and starting repository sync...' : 'Creating project...');
+  setProjectCreateStatus(hasRepositoryLink ? 'Creating project and starting repository sync...' : 'Creating project...');
   try {
     const createdProjectId = await createProject(name, {
-      repositoryUrl,
+      repositoryMode,
+      repositoryUrl: repositoryMode === 'github' ? repositoryUrl : '',
+      localDirectoryPath: repositoryMode === 'local' ? localDirectoryPath : '',
       createBoards
     });
     if (createdProjectId) {
@@ -3854,6 +4341,159 @@ function getProjectManageProjectEntry() {
   return getProjectEntry(id);
 }
 
+function normalizeProjectRepoModeValue(value) {
+  return String(value || '').trim().toLowerCase() === 'local' ? 'local' : 'github';
+}
+
+function getProjectManageRepositoryMode() {
+  return normalizeProjectRepoModeValue(els.projectManageRepoMode?.value || 'github');
+}
+
+function syncProjectManageRepositoryModeUi() {
+  const mode = getProjectManageRepositoryMode();
+  if (els.projectManageRepoUrlField) {
+    els.projectManageRepoUrlField.hidden = mode !== 'github';
+  }
+  if (els.projectManageLocalDirField) {
+    els.projectManageLocalDirField.hidden = mode !== 'local';
+  }
+}
+
+function applyProjectManageCodexPolicyPreset(presetKey) {
+  const preset = CODEX_POLICY_PRESETS[presetKey] || null;
+  if (!preset) return;
+  if (els.projectManageCodexSandbox) {
+    els.projectManageCodexSandbox.value = preset.sandboxMode || '';
+  }
+  if (els.projectManageCodexApproval) {
+    els.projectManageCodexApproval.value = preset.approvalPolicy || '';
+  }
+  if (els.projectManageCodexReasoning) {
+    els.projectManageCodexReasoning.value = preset.modelReasoningEffort || '';
+  }
+  if (els.projectManageCodexWebSearch) {
+    els.projectManageCodexWebSearch.value = preset.webSearchMode || '';
+  }
+  if (els.projectManageCodexNetwork) {
+    els.projectManageCodexNetwork.value = preset.networkAccessEnabled ? 'on' : 'off';
+  }
+}
+
+function readProjectManageCodexPolicyDraft() {
+  const model = String(els.projectManageCodexModel?.value || '').trim();
+  const sandboxMode = normalizeCodexPolicySandbox(els.projectManageCodexSandbox?.value || '');
+  const approvalPolicy = normalizeCodexPolicyApproval(els.projectManageCodexApproval?.value || '');
+  const modelReasoningEffort = normalizeCodexPolicyReasoning(els.projectManageCodexReasoning?.value || '');
+  const webSearchMode = normalizeCodexPolicyWebSearch(els.projectManageCodexWebSearch?.value || '');
+  const networkRaw = String(els.projectManageCodexNetwork?.value || '').trim().toLowerCase();
+
+  const next = {};
+  if (model) next.model = model;
+  if (sandboxMode) next.sandboxMode = sandboxMode;
+  if (approvalPolicy) next.approvalPolicy = approvalPolicy;
+  if (modelReasoningEffort) next.modelReasoningEffort = modelReasoningEffort;
+  if (webSearchMode) next.webSearchMode = webSearchMode;
+  if (networkRaw === 'on') next.networkAccessEnabled = true;
+  if (networkRaw === 'off') next.networkAccessEnabled = false;
+  return Object.keys(next).length ? next : null;
+}
+
+function setProjectManageCodexPolicyDraft(policy) {
+  const normalized = normalizeCodexPolicyEntry(policy);
+  if (els.projectManageCodexModel) {
+    els.projectManageCodexModel.value = normalized?.model || '';
+  }
+  if (els.projectManageCodexSandbox) {
+    els.projectManageCodexSandbox.value = normalized?.sandboxMode || '';
+  }
+  if (els.projectManageCodexApproval) {
+    els.projectManageCodexApproval.value = normalized?.approvalPolicy || '';
+  }
+  if (els.projectManageCodexReasoning) {
+    els.projectManageCodexReasoning.value = normalized?.modelReasoningEffort || '';
+  }
+  if (els.projectManageCodexWebSearch) {
+    els.projectManageCodexWebSearch.value = normalized?.webSearchMode || '';
+  }
+  if (els.projectManageCodexNetwork) {
+    if (normalized && Object.prototype.hasOwnProperty.call(normalized, 'networkAccessEnabled')) {
+      els.projectManageCodexNetwork.value = normalized.networkAccessEnabled ? 'on' : 'off';
+    } else {
+      els.projectManageCodexNetwork.value = '';
+    }
+  }
+  if (els.projectManageCodexPreset) {
+    els.projectManageCodexPreset.value = detectCodexPolicyPreset(normalized);
+  }
+}
+
+function onProjectManageCodexPresetChange() {
+  const preset = String(els.projectManageCodexPreset?.value || 'default').trim().toLowerCase();
+  if (preset === 'default') {
+    setProjectManageCodexPolicyDraft(null);
+    if (els.projectManageCodexPreset) {
+      els.projectManageCodexPreset.value = 'default';
+    }
+    return;
+  }
+  if (preset === 'custom') return;
+  applyProjectManageCodexPolicyPreset(preset);
+}
+
+function onProjectManageCodexAdvancedFieldChange() {
+  if (!els.projectManageCodexPreset) return;
+  const currentPreset = String(els.projectManageCodexPreset.value || '').trim().toLowerCase();
+  if (currentPreset && currentPreset !== 'custom') {
+    const draft = readProjectManageCodexPolicyDraft();
+    const detected = detectCodexPolicyPreset(draft);
+    els.projectManageCodexPreset.value = detected;
+  }
+}
+
+function hasProjectManageRepositoryDraft(project = getProjectManageProjectEntry()) {
+  if (!project) return false;
+  const savedMode = String(project.repository?.mode || '').trim().toLowerCase() === 'local' ? 'local' : 'github';
+  const selectedMode = getProjectManageRepositoryMode();
+  if (selectedMode !== savedMode) return true;
+
+  const savedUrl = String(project.repository?.url || '').trim();
+  const draftUrl = String(els.projectManageRepoUrl?.value || '').trim();
+  if (draftUrl !== savedUrl) return true;
+
+  const savedLocalDir = String(
+    project.repository?.localDirectoryPath
+    || project.repository?.workingDirectory
+    || project.repository?.clonePath
+    || ''
+  ).trim();
+  const draftLocalDir = String(els.projectManageLocalDir?.value || '').trim();
+  if (draftLocalDir !== savedLocalDir) return true;
+
+  const savedBoards = project.repository
+    ? Boolean(project.repository.createBoardsRequested)
+    : true;
+  const draftBoards = Boolean(els.projectManageBoards?.checked);
+  if (draftBoards !== savedBoards) return true;
+
+  const savedCodexPolicy = normalizeCodexPolicyEntry(project.repository?.codexPolicy);
+  const draftCodexPolicy = readProjectManageCodexPolicyDraft();
+  if (codexPolicyFingerprint(savedCodexPolicy) !== codexPolicyFingerprint(draftCodexPolicy)) return true;
+
+  return false;
+}
+
+function hasProjectManageNameDraft(project = getProjectManageProjectEntry()) {
+  if (!project) return false;
+  const savedName = String(project.name || 'Untitled Project').trim();
+  const draftName = String(els.projectManageName?.value || '').trim();
+  return draftName !== savedName;
+}
+
+function hasProjectManageModalDraft(project = getProjectManageProjectEntry()) {
+  if (!project) return false;
+  return hasProjectManageNameDraft(project) || hasProjectManageRepositoryDraft(project);
+}
+
 function setProjectManageStatus(message = '') {
   if (!els.projectManageStatus) return;
   els.projectManageStatus.textContent = String(message || '').trim();
@@ -3867,6 +4507,7 @@ function stopProjectManagePolling() {
 }
 
 function updateProjectManageControls() {
+  syncProjectManageRepositoryModeUi();
   const project = getProjectManageProjectEntry();
   const repository = project?.repository || null;
   const hasRepository = Boolean(repository);
@@ -3880,25 +4521,49 @@ function updateProjectManageControls() {
   if (els.projectManageClose) els.projectManageClose.disabled = busy;
   if (els.projectManageCancel) els.projectManageCancel.disabled = busy;
   if (els.projectManageName) els.projectManageName.disabled = busy;
+  if (els.projectManageRepoMode) {
+    els.projectManageRepoMode.disabled = busy || !serverReady;
+  }
   if (els.projectManageRepoUrl) {
-    els.projectManageRepoUrl.disabled = busy || !serverReady;
+    const mode = getProjectManageRepositoryMode();
+    els.projectManageRepoUrl.disabled = busy || !serverReady || mode !== 'github';
     els.projectManageRepoUrl.setAttribute('title', serverReady
       ? 'Link or replace repository URL'
+      : 'Repository linking requires server mode');
+  }
+  if (els.projectManageLocalDir) {
+    const mode = getProjectManageRepositoryMode();
+    els.projectManageLocalDir.disabled = busy || !serverReady || mode !== 'local';
+    els.projectManageLocalDir.setAttribute('title', serverReady
+      ? 'Link local working directory for Codex'
       : 'Repository linking requires server mode');
   }
   if (els.projectManageBoards) {
     els.projectManageBoards.disabled = busy || !serverReady;
   }
+  const codexPolicyDisabled = busy || !serverReady;
+  if (els.projectManageCodexPreset) {
+    els.projectManageCodexPreset.disabled = codexPolicyDisabled;
+    els.projectManageCodexPreset.setAttribute('title', serverReady
+      ? 'Override Codex tuning for this project'
+      : 'Codex policy tuning requires server mode');
+  }
+  [
+    els.projectManageCodexModel,
+    els.projectManageCodexSandbox,
+    els.projectManageCodexApproval,
+    els.projectManageCodexReasoning,
+    els.projectManageCodexWebSearch,
+    els.projectManageCodexNetwork
+  ].forEach((input) => {
+    if (!input) return;
+    input.disabled = codexPolicyDisabled;
+  });
 
   if (els.projectManageCheckStatus) {
-    els.projectManageCheckStatus.disabled = busy || !serverReady || !hasRepository;
-    els.projectManageCheckStatus.textContent = projectManageStatusBusy ? 'Checking...' : 'Status Check';
-    const title = !serverReady
-      ? 'Status check requires server mode'
-      : hasRepository
-        ? 'Refresh repository diagnostics'
-        : 'No linked repository';
-    els.projectManageCheckStatus.setAttribute('title', title);
+    els.projectManageCheckStatus.disabled = true;
+    els.projectManageCheckStatus.textContent = 'Status Check';
+    els.projectManageCheckStatus.setAttribute('title', 'Status check is disabled in the project modal.');
   }
 
   if (els.projectManageResync) {
@@ -3916,12 +4581,20 @@ function updateProjectManageControls() {
 function renderProjectManageMeta() {
   const project = getProjectManageProjectEntry();
   if (!project) {
+    if (els.projectManageRepoMode) {
+      els.projectManageRepoMode.value = 'github';
+    }
+    if (els.projectManageLocalDir) {
+      els.projectManageLocalDir.value = '';
+    }
     if (els.projectManageRepoUrl) {
       els.projectManageRepoUrl.value = '';
     }
     if (els.projectManageBoards) {
       els.projectManageBoards.checked = true;
     }
+    setProjectManageCodexPolicyDraft(null);
+    syncProjectManageRepositoryModeUi();
     if (els.projectManageMeta) {
       els.projectManageMeta.textContent = 'Project metadata is unavailable.';
     }
@@ -3960,52 +4633,16 @@ function renderProjectManageMeta() {
 }
 
 async function refreshProjectManageStatus(options = {}) {
-  const id = getProjectManageProjectId();
-  if (!id) return;
-  const force = Boolean(options.force);
   const silent = Boolean(options.silent);
-  if (!force && (projectManageRenameBusy || projectManageStatusBusy || projectManageResyncBusy)) return;
-
-  const current = getProjectEntry(id);
-  if (!current) {
-    setProjectManageModalOpen(false);
-    return;
-  }
-
+  projectManageStatusBusy = false;
+  renderProjectManageMeta();
   if (!silent) {
-    setProjectManageStatus('Checking repository status...');
-  }
-  projectManageStatusBusy = true;
-  updateProjectManageControls();
-  try {
-    await refreshProjectFromServer(id);
-    const refreshed = getProjectEntry(id);
-    if (refreshed?.repository) {
-      await refreshRepositoryHealth(id);
-    } else {
-      setRepoAssistantHealth(id, null);
-    }
-    renderProjectManageMeta();
-    if (!silent) {
-      setProjectManageStatus('Status refreshed.');
-    }
-  } catch (err) {
-    if (!silent) {
-      setProjectManageStatus(`Status check failed: ${err?.message || 'unknown error'}`);
-    }
-  } finally {
-    projectManageStatusBusy = false;
-    updateProjectManageControls();
+    setProjectManageStatus('Status check is disabled in the project modal.');
   }
 }
 
 function startProjectManagePolling() {
   stopProjectManagePolling();
-  if (!els.projectManageModal || els.projectManageModal.hidden) return;
-  if (!IS_SERVER_MODE || forceClientMode) return;
-  projectManagePollTimer = window.setInterval(() => {
-    void refreshProjectManageStatus({ silent: true });
-  }, 3000);
 }
 
 function setProjectManageModalOpen(open, options = {}) {
@@ -4017,12 +4654,20 @@ function setProjectManageModalOpen(open, options = {}) {
     projectManageRenameBusy = false;
     projectManageStatusBusy = false;
     projectManageResyncBusy = false;
+    if (els.projectManageRepoMode) {
+      els.projectManageRepoMode.value = 'github';
+    }
+    if (els.projectManageLocalDir) {
+      els.projectManageLocalDir.value = '';
+    }
     if (els.projectManageRepoUrl) {
       els.projectManageRepoUrl.value = '';
     }
     if (els.projectManageBoards) {
       els.projectManageBoards.checked = true;
     }
+    setProjectManageCodexPolicyDraft(null);
+    syncProjectManageRepositoryModeUi();
     setProjectManageStatus('');
     stopProjectManagePolling();
     updateProjectManageControls();
@@ -4048,14 +4693,23 @@ function setProjectManageModalOpen(open, options = {}) {
   if (els.projectManageName) {
     els.projectManageName.value = project.name || 'Untitled Project';
   }
+  const repositoryMode = String(project.repository?.mode || '').trim().toLowerCase() === 'local' ? 'local' : 'github';
+  if (els.projectManageRepoMode) {
+    els.projectManageRepoMode.value = repositoryMode;
+  }
   if (els.projectManageRepoUrl) {
     els.projectManageRepoUrl.value = project.repository?.url || '';
+  }
+  if (els.projectManageLocalDir) {
+    els.projectManageLocalDir.value = project.repository?.localDirectoryPath || project.repository?.workingDirectory || project.repository?.clonePath || '';
   }
   if (els.projectManageBoards) {
     els.projectManageBoards.checked = project.repository
       ? Boolean(project.repository.createBoardsRequested)
       : true;
   }
+  setProjectManageCodexPolicyDraft(project.repository?.codexPolicy || null);
+  syncProjectManageRepositoryModeUi();
   setProjectManageStatus(IS_SERVER_MODE && !forceClientMode
     ? ''
     : 'Repository linking and status actions require server mode.');
@@ -4065,8 +4719,6 @@ function setProjectManageModalOpen(open, options = {}) {
     els.projectManageName?.focus();
     els.projectManageName?.select();
   }, 0);
-  void refreshProjectManageStatus({ silent: true, force: true });
-  startProjectManagePolling();
 }
 
 async function submitProjectManageForm() {
@@ -4081,13 +4733,67 @@ async function submitProjectManageForm() {
     els.projectManageName?.focus();
     return;
   }
+  const nextRepositoryMode = getProjectManageRepositoryMode();
   const nextRepositoryUrl = String(els.projectManageRepoUrl?.value || '').trim();
+  const nextLocalDirectory = String(els.projectManageLocalDir?.value || '').trim();
   const createBoards = Boolean(els.projectManageBoards?.checked);
+  const nextCodexPolicy = readProjectManageCodexPolicyDraft();
   const currentName = String(project.name || '').trim();
-  const currentRepositoryUrl = String(project.repository?.url || '').trim();
+  const currentRepository = project.repository || null;
+  const currentRepositoryMode = String(currentRepository?.mode || '').trim().toLowerCase() === 'local' ? 'local' : 'github';
+  const currentRepositoryUrl = String(currentRepository?.url || '').trim();
+  const currentLocalDirectory = String(
+    currentRepository?.localDirectoryPath || currentRepository?.workingDirectory || currentRepository?.clonePath || ''
+  ).trim();
+  const currentCreateBoards = currentRepository
+    ? Boolean(currentRepository.createBoardsRequested)
+    : true;
+  const currentCodexPolicy = normalizeCodexPolicyEntry(currentRepository?.codexPolicy);
+  const createBoardsChanged = Boolean(currentRepository) && createBoards !== currentCreateBoards;
+  const codexPolicyChanged = Boolean(currentRepository)
+    && codexPolicyFingerprint(currentCodexPolicy) !== codexPolicyFingerprint(nextCodexPolicy);
   const nameChanged = nextName !== currentName;
-  const repositoryChanged = Boolean(nextRepositoryUrl) && nextRepositoryUrl !== currentRepositoryUrl;
-  if (!nameChanged && !repositoryChanged) {
+  let repositoryPatch = null;
+  if (nextRepositoryMode === 'local') {
+    if (nextLocalDirectory) {
+      const localChanged = currentRepositoryMode !== 'local' || nextLocalDirectory !== currentLocalDirectory;
+      if (localChanged) {
+        repositoryPatch = {
+          repositoryMode: 'local',
+          localDirectoryPath: nextLocalDirectory,
+          createBoards
+        };
+      }
+    } else if (currentRepositoryMode !== 'local') {
+      setProjectManageStatus('Local directory path is required for local repository mode.');
+      els.projectManageLocalDir?.focus();
+      return;
+    }
+  } else if (nextRepositoryMode === 'github') {
+    if (nextRepositoryUrl) {
+      const githubChanged = currentRepositoryMode !== 'github' || nextRepositoryUrl !== currentRepositoryUrl;
+      if (githubChanged) {
+        repositoryPatch = {
+          repositoryMode: 'github',
+          repositoryUrl: nextRepositoryUrl,
+          createBoards
+        };
+      }
+    } else if (currentRepositoryMode !== 'github' && currentRepository) {
+      setProjectManageStatus('GitHub repository URL is required for GitHub mode.');
+      els.projectManageRepoUrl?.focus();
+      return;
+    }
+  }
+
+  const repositorySettingsPatch = (!repositoryPatch && currentRepository && (createBoardsChanged || codexPolicyChanged))
+    ? {
+      createBoards,
+      codexPolicy: nextCodexPolicy
+    }
+    : null;
+
+  if (!nameChanged && !repositoryPatch && !repositorySettingsPatch) {
     setProjectManageStatus('No project changes to save.');
     return;
   }
@@ -4095,15 +4801,18 @@ async function submitProjectManageForm() {
   projectManageRenameBusy = true;
   updateProjectManageControls();
   try {
-    if (repositoryChanged) {
+    if (repositoryPatch || repositorySettingsPatch) {
       if (!(await ensureServerMode())) {
-        setProjectManageStatus('Repository linking requires server mode.');
+        setProjectManageStatus('Repository updates require server mode.');
         return;
       }
-      const body = {
-        repositoryUrl: nextRepositoryUrl,
-        createBoards
-      };
+      const body = repositoryPatch ? { ...repositoryPatch } : {};
+      if (repositorySettingsPatch) {
+        body.createBoards = createBoards;
+      }
+      if (repositoryPatch || codexPolicyChanged) {
+        body.codexPolicy = nextCodexPolicy;
+      }
       if (nameChanged) {
         body.name = nextName;
       }
@@ -4119,14 +4828,26 @@ async function submitProjectManageForm() {
         await refreshProjectFromServer(id);
       }
       setRepoAssistantHealth(id, null);
-      await refreshProjectManageStatus({ force: true, silent: true });
-      setProjectManageStatus('Project saved. Repository sync queued.');
+      if (repositoryPatch) {
+        setProjectManageStatus('Project saved. Repository sync queued.');
+      } else if (createBoardsChanged && createBoards) {
+        setProjectManageStatus('Project saved. Guide indexing queued.');
+      } else {
+        setProjectManageStatus('Project saved.');
+      }
       const latest = getProjectEntry(id);
       if (els.projectManageName && latest?.name) {
         els.projectManageName.value = latest.name;
       }
+      const latestMode = String(latest?.repository?.mode || '').trim().toLowerCase() === 'local' ? 'local' : 'github';
+      if (els.projectManageRepoMode) {
+        els.projectManageRepoMode.value = latestMode;
+      }
       if (els.projectManageRepoUrl) {
-        els.projectManageRepoUrl.value = latest?.repository?.url || nextRepositoryUrl;
+        els.projectManageRepoUrl.value = latest?.repository?.url || '';
+      }
+      if (els.projectManageLocalDir) {
+        els.projectManageLocalDir.value = latest?.repository?.localDirectoryPath || latest?.repository?.workingDirectory || latest?.repository?.clonePath || '';
       }
       if (els.projectManageBoards) {
         const nextBoards = latest?.repository
@@ -4134,6 +4855,8 @@ async function submitProjectManageForm() {
           : createBoards;
         els.projectManageBoards.checked = nextBoards;
       }
+      setProjectManageCodexPolicyDraft(latest?.repository?.codexPolicy || nextCodexPolicy);
+      syncProjectManageRepositoryModeUi();
       renderProjectManageMeta();
       return;
     }
@@ -4156,7 +4879,7 @@ async function submitProjectManageForm() {
 }
 
 async function handleProjectManageStatusCheck() {
-  await refreshProjectManageStatus({ force: true, silent: false });
+  setProjectManageStatus('Status check is disabled in the project modal.');
 }
 
 async function handleProjectManageResync() {
@@ -4189,7 +4912,6 @@ async function handleProjectManageResync() {
     } else {
       await refreshProjectFromServer(id);
     }
-    await refreshProjectManageStatus({ force: true, silent: true });
     setProjectManageStatus('Repository resync queued.');
   } catch (err) {
     setProjectManageStatus(`Resync failed: ${err?.message || 'unknown error'}`);
@@ -4653,19 +5375,32 @@ function refreshProjectList() {
     const managedProject = getProjectEntry(projectManageModalProjectId);
     const activeElement = document.activeElement;
     const editingName = activeElement === els.projectManageName;
+    const editingRepoMode = activeElement === els.projectManageRepoMode;
     const editingRepoUrl = activeElement === els.projectManageRepoUrl;
+    const editingLocalDir = activeElement === els.projectManageLocalDir;
     const editingBoards = activeElement === els.projectManageBoards;
-    if (managedProject && els.projectManageName && !projectManageRenameBusy && !editingName) {
+    const modalDraft = hasProjectManageModalDraft(managedProject);
+    if (managedProject && els.projectManageName && !projectManageRenameBusy && !editingName && !modalDraft) {
       els.projectManageName.value = managedProject.name || 'Untitled Project';
     }
-    if (managedProject && els.projectManageRepoUrl && !projectManageRenameBusy && !editingRepoUrl) {
+    if (managedProject && els.projectManageRepoMode && !projectManageRenameBusy && !editingRepoMode && !modalDraft) {
+      els.projectManageRepoMode.value = String(managedProject.repository?.mode || '').trim().toLowerCase() === 'local' ? 'local' : 'github';
+    }
+    if (managedProject && els.projectManageRepoUrl && !projectManageRenameBusy && !editingRepoUrl && !modalDraft) {
       els.projectManageRepoUrl.value = managedProject.repository?.url || '';
     }
-    if (managedProject && els.projectManageBoards && !projectManageRenameBusy && !editingBoards) {
+    if (managedProject && els.projectManageLocalDir && !projectManageRenameBusy && !editingLocalDir && !modalDraft) {
+      els.projectManageLocalDir.value = managedProject.repository?.localDirectoryPath || managedProject.repository?.workingDirectory || managedProject.repository?.clonePath || '';
+    }
+    if (managedProject && els.projectManageBoards && !projectManageRenameBusy && !editingBoards && !modalDraft) {
       els.projectManageBoards.checked = managedProject.repository
         ? Boolean(managedProject.repository.createBoardsRequested)
         : true;
     }
+    if (managedProject && !projectManageRenameBusy && !modalDraft) {
+      setProjectManageCodexPolicyDraft(managedProject.repository?.codexPolicy || null);
+    }
+    syncProjectManageRepositoryModeUi();
     renderProjectManageMeta();
   }
   updateRepoAssistantButton();
@@ -4933,14 +5668,32 @@ async function createLocalBoard(name, options = {}) {
 
 async function createProject(name, options = {}) {
   const resolvedName = String(name || '').trim() || 'Untitled Project';
-  const repositoryUrl = String(options?.repositoryUrl || '').trim();
+  const requestedMode = options?.repositoryMode
+    || (String(options?.localDirectoryPath || '').trim() ? 'local' : 'github');
+  const repositoryMode = normalizeProjectRepoModeValue(requestedMode);
+  const repositoryUrlRaw = String(options?.repositoryUrl || '').trim();
+  const localDirectoryPathRaw = String(options?.localDirectoryPath || '').trim();
+  const repositoryUrl = repositoryMode === 'github' ? repositoryUrlRaw : '';
+  const localDirectoryPath = repositoryMode === 'local' ? localDirectoryPathRaw : '';
+  const hasRepositoryLink = repositoryMode === 'local'
+    ? Boolean(localDirectoryPath)
+    : Boolean(repositoryUrl);
   const createBoards = options?.createBoards !== false;
+  const codexPolicy = normalizeCodexPolicyEntry(options?.codexPolicy);
   if (await ensureServerMode()) {
     try {
       const body = { name: resolvedName };
-      if (repositoryUrl) {
-        body.repositoryUrl = repositoryUrl;
+      if (hasRepositoryLink) {
+        body.repositoryMode = repositoryMode;
         body.createBoards = Boolean(createBoards);
+        if (codexPolicy) {
+          body.codexPolicy = codexPolicy;
+        }
+        if (repositoryMode === 'local') {
+          body.localDirectoryPath = localDirectoryPath;
+        } else {
+          body.repositoryUrl = repositoryUrl;
+        }
       }
       const response = await apiFetch('/api/projects', {
         method: 'POST',
@@ -4972,7 +5725,7 @@ async function createProject(name, options = {}) {
   };
   projectIndex.push(entry);
   await activateProject(id, { force: true, createBoardIfEmpty: false });
-  if (repositoryUrl) {
+  if (hasRepositoryLink) {
     setStatus('Project created locally. Repository linking requires server mode.', 2400);
   } else {
     setStatus('Project created.');
@@ -5078,7 +5831,8 @@ async function activateProject(projectId, options = {}) {
     activeProjectId = projectId;
     activeBoardId = null;
     if (codexDiagOpen) {
-      resetCodexDiagnosticsTrace(projectId);
+      const preset = resolveCodexDiagnosticsPreset();
+      resetCodexDiagnosticsTrace(projectId, preset.scope, preset.label);
       void refreshCodexDiagnosticsPanel();
     }
     ensureCodexComposerHealth(projectId);
@@ -5146,7 +5900,8 @@ async function activateProject(projectId, options = {}) {
     const localProjectId = forceClientMode && activeProjectId ? activeProjectId : projectId;
     activeProjectId = localProjectId;
     if (codexDiagOpen) {
-      resetCodexDiagnosticsTrace(localProjectId);
+      const preset = resolveCodexDiagnosticsPreset();
+      resetCodexDiagnosticsTrace(localProjectId, preset.scope, preset.label);
       void refreshCodexDiagnosticsPanel();
     }
     ensureCodexComposerHealth(localProjectId);
@@ -8170,7 +8925,7 @@ function updateRepoAssistantButton() {
   if (!enabled) {
     title = 'Repository assistant requires server mode';
   } else if (!repository) {
-    title = 'Link a GitHub repository when creating this project';
+    title = 'Link a GitHub repository or local directory to this project';
   } else if (repository.status === 'ready' && health && health.ready) {
     title = 'Ask questions about linked repository';
   } else if (repository.status === 'ready' && !health) {
@@ -8589,35 +9344,139 @@ function normalizeProjectMeta(entry) {
   };
 }
 
+function normalizeCodexPolicySandbox(value) {
+  const mode = String(value || '').trim().toLowerCase();
+  return CODEX_POLICY_SANDBOX_VALUES.has(mode) ? mode : '';
+}
+
+function normalizeCodexPolicyApproval(value) {
+  const mode = String(value || '').trim().toLowerCase();
+  return CODEX_POLICY_APPROVAL_VALUES.has(mode) ? mode : '';
+}
+
+function normalizeCodexPolicyReasoning(value) {
+  const mode = String(value || '').trim().toLowerCase();
+  return CODEX_POLICY_REASONING_VALUES.has(mode) ? mode : '';
+}
+
+function normalizeCodexPolicyWebSearch(value) {
+  const mode = String(value || '').trim().toLowerCase();
+  return CODEX_POLICY_WEB_SEARCH_VALUES.has(mode) ? mode : '';
+}
+
+function normalizeCodexPolicyBoolean(value) {
+  if (typeof value === 'boolean') return value;
+  const text = String(value || '').trim().toLowerCase();
+  if (!text) return null;
+  if (text === '1' || text === 'true' || text === 'yes' || text === 'on') return true;
+  if (text === '0' || text === 'false' || text === 'no' || text === 'off') return false;
+  return null;
+}
+
+function normalizeCodexPolicyEntry(entry) {
+  if (!entry || typeof entry !== 'object') return null;
+  const next = {};
+  const model = String(entry.model || '').trim();
+  if (model) next.model = model.slice(0, 180);
+
+  const sandboxMode = normalizeCodexPolicySandbox(entry.sandboxMode || entry.sandbox);
+  if (sandboxMode) next.sandboxMode = sandboxMode;
+
+  const approvalPolicy = normalizeCodexPolicyApproval(entry.approvalPolicy || entry.approval);
+  if (approvalPolicy) next.approvalPolicy = approvalPolicy;
+
+  const reasoning = normalizeCodexPolicyReasoning(
+    entry.modelReasoningEffort || entry.reasoning || entry.reasoningEffort
+  );
+  if (reasoning) next.modelReasoningEffort = reasoning;
+
+  const webSearchMode = normalizeCodexPolicyWebSearch(entry.webSearchMode || entry.webSearch);
+  if (webSearchMode) next.webSearchMode = webSearchMode;
+
+  const hasNetworkFlag = Object.prototype.hasOwnProperty.call(entry, 'networkAccessEnabled')
+    || Object.prototype.hasOwnProperty.call(entry, 'networkAccess');
+  if (hasNetworkFlag) {
+    const network = normalizeCodexPolicyBoolean(
+      Object.prototype.hasOwnProperty.call(entry, 'networkAccessEnabled')
+        ? entry.networkAccessEnabled
+        : entry.networkAccess
+    );
+    if (network != null) {
+      next.networkAccessEnabled = network;
+    }
+  }
+  return Object.keys(next).length ? next : null;
+}
+
+function codexPolicyFingerprint(policy) {
+  const normalized = normalizeCodexPolicyEntry(policy);
+  if (!normalized) return '';
+  const sorted = Object.keys(normalized)
+    .sort()
+    .reduce((acc, key) => {
+      acc[key] = normalized[key];
+      return acc;
+    }, {});
+  return JSON.stringify(sorted);
+}
+
+function detectCodexPolicyPreset(policy) {
+  const normalized = normalizeCodexPolicyEntry(policy);
+  if (!normalized) return 'default';
+  const target = codexPolicyFingerprint(normalized);
+  for (const key of ['safe', 'balanced', 'power']) {
+    const preset = CODEX_POLICY_PRESETS[key];
+    if (codexPolicyFingerprint(preset) === target) {
+      return key;
+    }
+  }
+  return 'custom';
+}
+
 function normalizeRepositoryEntry(entry) {
   if (!entry || typeof entry !== 'object') return null;
+  const modeRaw = String(entry.mode || entry.provider || '').trim().toLowerCase();
+  const mode = modeRaw === 'local' ? 'local' : 'github';
   const statusRaw = String(entry.status || '').trim().toLowerCase();
   const guideStatusRaw = String(entry.guideStatus || '').trim().toLowerCase();
+  const indexStatusRaw = String(entry.indexStatus || entry.guideStatus || '').trim().toLowerCase();
   const status = statusRaw === 'ready' || statusRaw === 'error' || statusRaw === 'cloning'
     ? statusRaw
     : 'pending';
   const guideStatus = guideStatusRaw === 'queued' || guideStatusRaw === 'generating' || guideStatusRaw === 'ready' || guideStatusRaw === 'error'
     ? guideStatusRaw
     : 'idle';
+  const indexStatus = indexStatusRaw === 'queued' || indexStatusRaw === 'generating' || indexStatusRaw === 'ready' || indexStatusRaw === 'error'
+    ? indexStatusRaw
+    : 'idle';
   const guideBoardIds = Array.isArray(entry.guideBoardIds)
     ? entry.guideBoardIds.map((id) => String(id || '').trim()).filter(Boolean)
     : [];
+  const clonePath = String(entry.clonePath || '').trim();
+  const workingDirectory = String(entry.workingDirectory || entry.localDirectoryPath || clonePath).trim();
   return {
-    provider: String(entry.provider || 'github'),
+    mode,
+    provider: String(entry.provider || (mode === 'local' ? 'local' : 'github')),
     owner: String(entry.owner || '').trim(),
     repo: String(entry.repo || '').trim(),
     url: String(entry.url || '').trim(),
     cloneUrl: String(entry.cloneUrl || '').trim(),
-    clonePath: String(entry.clonePath || '').trim(),
+    clonePath,
+    workingDirectory,
+    localDirectoryPath: String(entry.localDirectoryPath || (mode === 'local' ? workingDirectory : '')).trim(),
     defaultBranch: String(entry.defaultBranch || '').trim(),
     status,
     guideStatus,
+    indexStatus,
     guideBoardIds,
     createBoardsRequested: Boolean(entry.createBoardsRequested),
     lastClonedAt: entry.lastClonedAt || null,
     lastIndexedAt: entry.lastIndexedAt || null,
     lastError: String(entry.lastError || '').trim(),
-    codexThreadId: String(entry.codexThreadId || '').trim()
+    codexThreadId: String(entry.codexThreadId || '').trim(),
+    codexIndexThreadId: String(entry.codexIndexThreadId || '').trim(),
+    codexWorkThreadId: String(entry.codexWorkThreadId || '').trim(),
+    codexPolicy: normalizeCodexPolicyEntry(entry.codexPolicy)
   };
 }
 
@@ -8879,15 +9738,27 @@ function getRepoAssistantHealth(projectId = activeProjectId) {
   return repoAssistantHealthByProject.get(id) || null;
 }
 
+function formatRepositoryTargetLabel(repository) {
+  if (!repository) return 'repository';
+  const mode = String(repository.mode || repository.provider || '').trim().toLowerCase();
+  if (mode === 'local') {
+    return String(repository.localDirectoryPath || repository.workingDirectory || repository.clonePath || '').trim() || 'local directory';
+  }
+  if (repository.owner && repository.repo) {
+    return `${repository.owner}/${repository.repo}`;
+  }
+  return repository.url || 'repository';
+}
+
 function formatRepoStatusText(repository, health = null) {
   if (!repository) return 'No repository linked to this project.';
-  const target = repository.owner && repository.repo
-    ? `${repository.owner}/${repository.repo}`
-    : repository.url || 'repository';
+  const mode = String(repository.mode || repository.provider || '').trim().toLowerCase() === 'local' ? 'local' : 'github';
+  const target = formatRepositoryTargetLabel(repository);
   const parts = [
-    `Repo: ${target}`,
+    `${mode === 'local' ? 'Local dir' : 'Repo'}: ${target}`,
     `status: ${repository.status || 'pending'}`,
-    `guide: ${repository.guideStatus || 'idle'}`
+    `guide: ${repository.guideStatus || 'idle'}`,
+    `mode: ${mode}`
   ];
   if (health && typeof health === 'object') {
     parts.push(`diagnostic: ${health.ready ? 'ready' : 'degraded'}`);
@@ -8915,17 +9786,25 @@ function formatRepoDiagnosticsText(health) {
   if (!health || typeof health !== 'object') {
     return 'Diagnostics are not loaded yet.';
   }
+  const repositoryMode = String(health.repositoryMode || 'github').trim().toLowerCase() === 'local' ? 'local' : 'github';
   const codex = health.codex && typeof health.codex === 'object' ? health.codex : {};
   const clone = health.clone && typeof health.clone === 'object' ? health.clone : {};
   const worker = health.worker && typeof health.worker === 'object' ? health.worker : null;
-  const statusLine = [
+  const effectivePolicy = health.effectiveCodexPolicy && typeof health.effectiveCodexPolicy === 'object'
+    ? health.effectiveCodexPolicy
+    : codex.tuning;
+  const statusParts = [
+    `mode=${repositoryMode}`,
     `repo=${health.repositoryStatus || 'pending'}`,
-    `clone=${clone.exists ? 'ok' : 'missing'}`,
-    `git=${clone.gitRepo ? 'ok' : 'missing'}`,
+    `dir=${clone.exists ? 'ok' : 'missing'}`,
     `codex=${codex.ready ? 'ready' : 'blocked'}`,
     `thread=${health.threadId ? 'tracked' : 'new'}`
-  ].join(' | ');
-  const tuningLine = formatCodexTuningSummary(codex.tuning);
+  ];
+  if (repositoryMode !== 'local') {
+    statusParts.push(`git=${clone.gitRepo ? 'ok' : 'missing'}`);
+  }
+  const statusLine = statusParts.join(' | ');
+  const tuningLine = formatCodexTuningSummary(effectivePolicy);
   const issueRows = Array.isArray(health.issues)
     ? health.issues.map((entry) => String(entry || '').trim()).filter(Boolean)
     : [];
@@ -8949,10 +9828,9 @@ function formatRepoDiagnosticsText(health) {
 function formatRepoScopeLabel(project, repository) {
   if (!project) return 'Ask questions about the linked repository.';
   if (!repository) return `${project.name} has no linked repository yet.`;
-  const repoName = repository.owner && repository.repo
-    ? `${repository.owner}/${repository.repo}`
-    : repository.url || 'repository';
-  return `${project.name} -> ${repoName}`;
+  const mode = String(repository.mode || repository.provider || '').trim().toLowerCase() === 'local' ? 'local' : 'github';
+  const repoName = formatRepositoryTargetLabel(repository);
+  return `${project.name} -> ${mode === 'local' ? 'local' : 'repo'}: ${repoName}`;
 }
 
 function renderRepoAssistantResults() {
@@ -9074,6 +9952,7 @@ async function refreshRepositoryHealth(projectId = activeProjectId) {
   } catch (err) {
     setRepoAssistantHealth(id, {
       ready: false,
+      repositoryMode: String(repository.mode || repository.provider || '').trim().toLowerCase() === 'local' ? 'local' : 'github',
       repositoryStatus: repository.status || 'pending',
       guideStatus: repository.guideStatus || 'idle',
       threadId: repository.codexThreadId || '',
@@ -9086,6 +9965,7 @@ async function refreshRepositoryHealth(projectId = activeProjectId) {
         ready: false,
         tuning: null
       },
+      effectiveCodexPolicy: null,
       issues: [String(err?.message || 'Repository diagnostics request failed.').trim()]
     });
     return getRepoAssistantHealth(id);
@@ -9167,7 +10047,12 @@ async function askRepositoryQuestion() {
     });
     const answer = String(response?.answer || '').trim() || 'No answer returned.';
     const citations = Array.isArray(response?.citations) ? response.citations : [];
-    history.push({ role: 'assistant', text: answer, citations });
+    const warning = String(response?.warning || '').trim();
+    const responseMode = String(response?.responseMode || '').trim().toLowerCase() === 'fallback'
+      ? 'fallback'
+      : 'codex';
+    const assistantText = warning ? `${warning}\n\n${answer}` : answer;
+    history.push({ role: 'assistant', text: assistantText, citations, responseMode });
     if (response?.repository) {
       updateProjectIndexEntry(projectId, {
         repository: normalizeRepositoryEntry(response.repository),
@@ -9180,6 +10065,9 @@ async function askRepositoryQuestion() {
     await refreshRepositoryHealth(projectId);
     renderRepoAssistantResults();
     updateRepoAssistantButton();
+    if (warning) {
+      setStatus(warning, 3200);
+    }
   } catch (err) {
     history.push({
       role: 'assistant',

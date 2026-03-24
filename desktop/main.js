@@ -430,6 +430,22 @@ function registerIpc() {
     }
     return runtimeInfo();
   });
+  ipcMain.handle('desktop:pick-directory', async (_event, options = {}) => {
+    const input = options && typeof options === 'object' ? options : {};
+    const title = String(input.title || 'Select Folder').trim() || 'Select Folder';
+    const defaultPath = sanitizePath(input.defaultPath) || desktopConfig?.dataDir || resolveDefaultDataDir();
+    const owner = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+    const result = await dialog.showOpenDialog(owner, {
+      title,
+      buttonLabel: 'Select Folder',
+      defaultPath,
+      properties: ['openDirectory', 'createDirectory']
+    });
+    if (result.canceled || !Array.isArray(result.filePaths) || !result.filePaths.length) {
+      return { canceled: true, path: '' };
+    }
+    return { canceled: false, path: String(result.filePaths[0] || '').trim() };
+  });
   ipcMain.handle('desktop:open-data-dir', async () => {
     await fs.mkdir(desktopConfig.dataDir, { recursive: true });
     await shell.openPath(desktopConfig.dataDir);

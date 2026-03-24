@@ -266,7 +266,7 @@
               <div class="search-header">
                 <div>
                   <div class="search-title">Search</div>
-                  <div class="search-sub">Find boards and nodes across projects. Use <code>project:&lt;id&gt;</code> and <code>board:&lt;id&gt;</code> in query text.</div>
+                  <!-- <div class="search-sub">Find boards and nodes across projects. Use <code>project:&lt;id&gt;</code> and <code>board:&lt;id&gt;</code> in query text.</div> -->
                 </div>
                 <button class="btn ghost search-close" id="searchClose" type="button" aria-label="Close search panel">Close</button>
               </div>
@@ -368,8 +368,9 @@
               <textarea id="aiPromptInput" placeholder="Cast your spell....."></textarea>
               <div class="ai-composer-actions">
                 <div class="composer-mode-group" role="group" aria-label="Assistant mode">
-                  <button class="input-btn secondary composer-mode-btn is-active" id="composerModeAi" type="button" aria-pressed="true">AI</button>
-                  <button class="input-btn secondary composer-mode-btn" id="composerModeCodex" type="button" aria-pressed="false">Codex</button>
+                  <button class="input-btn secondary composer-mode-btn is-active" id="composerModeAi" type="button" aria-pressed="true">Board AI</button>
+                  <button class="input-btn secondary composer-mode-btn" id="composerModeCodex" type="button" aria-pressed="false">Query Repo</button>
+                  <button class="input-btn secondary composer-mode-btn" id="composerModeWork" type="button" aria-pressed="false">Work</button>
                 </div>
                 <input
                   type="file"
@@ -515,7 +516,7 @@
             <div class="modal-header">
                 <div>
                     <div class="modal-title">New Project</div>
-                    <div class="modal-sub">Create a project, optionally link a GitHub repository, and bootstrap guide boards.</div>
+                    <!-- <div class="modal-sub">Create a project, optionally link a repository, and bootstrap guide boards.</div> -->
                 </div>
                 <button class="btn ghost modal-close" id="projectCreateClose" type="button">Close</button>
             </div>
@@ -525,13 +526,29 @@
                     <input id="projectCreateName" type="text" placeholder="Project name" autocomplete="off" />
                 </div>
                 <div class="modal-field">
+                    <label for="projectCreateRepoMode">Repository Source</label>
+                    <select id="projectCreateRepoMode">
+                        <option value="github">GitHub Repository</option>
+                        <option value="local">Local Directory</option>
+                    </select>
+                    <!-- <div class="field-note">Choose where Codex should run repository analysis commands.</div> -->
+                </div>
+                <div class="modal-field" id="projectCreateRepoUrlField">
                     <label for="projectCreateRepoUrl">GitHub Repository (Optional)</label>
                     <input id="projectCreateRepoUrl" type="url" placeholder="https://github.com/owner/repo" autocomplete="off" />
-                    <div class="field-note">Public GitHub repositories are supported for automated clone + analysis.</div>
+                    <!-- <div class="field-note">Public GitHub repositories are supported for automated clone + analysis.</div> -->
+                </div>
+                <div class="modal-field" id="projectCreateLocalDirField" hidden>
+                    <label for="projectCreateLocalDir">Local Directory (Optional)</label>
+                    <div class="path-picker-row">
+                        <input id="projectCreateLocalDir" type="text" placeholder="C:\\path\\to\\repo" autocomplete="off" />
+                        <button class="btn ghost" id="projectCreateLocalDirBrowse" type="button">Browse...</button>
+                    </div>
+                    <div class="field-note">Codex commands run directly in this local directory on the server machine.</div>
                 </div>
                 <label class="project-create-toggle" for="projectCreateBoards">
-                    <input id="projectCreateBoards" type="checkbox" checked />
-                    <span>Create guide boards after repository clone</span>
+                    <input id="projectCreateBoards" type="checkbox"/>
+                    <span>Create guide boards after repository indexing</span>
                 </label>
                 <div class="project-create-status" id="projectCreateStatus" aria-live="polite"></div>
                 <div class="modal-actions">
@@ -546,7 +563,7 @@
             <div class="modal-header">
                 <div>
                     <div class="modal-title">Project</div>
-                    <div class="modal-sub">Rename project, link/relink repository, and manage status.</div>
+                    <!-- <div class="modal-sub">Rename project, link/relink repository, and manage status.</div> -->
                 </div>
                 <button class="btn ghost modal-close" id="projectManageClose" type="button">Close</button>
             </div>
@@ -556,14 +573,97 @@
                     <input id="projectManageName" type="text" placeholder="Project name" autocomplete="off" />
                 </div>
                 <div class="modal-field">
+                    <label for="projectManageRepoMode">Repository Source</label>
+                    <select id="projectManageRepoMode">
+                        <option value="github">GitHub Repository</option>
+                        <option value="local">Local Directory</option>
+                    </select>
+                    <!-- <div class="field-note">Choose where Codex should run repository analysis commands.</div> -->
+                </div>
+                <div class="modal-field" id="projectManageRepoUrlField">
                     <label for="projectManageRepoUrl">GitHub Repository</label>
                     <input id="projectManageRepoUrl" type="url" placeholder="https://github.com/owner/repo" autocomplete="off" />
-                    <div class="field-note">Link or replace the project repository. Public GitHub repositories are supported.</div>
+                    <!-- <div class="field-note">Link or replace the project repository. Public GitHub repositories are supported.</div> -->
+                </div>
+                <div class="modal-field" id="projectManageLocalDirField" hidden>
+                    <label for="projectManageLocalDir">Local Directory</label>
+                    <input id="projectManageLocalDir" type="text" placeholder="C:\\path\\to\\repo" autocomplete="off" />
+                    <div class="field-note">Codex commands run directly in this local directory on the server machine.</div>
                 </div>
                 <label class="project-create-toggle" for="projectManageBoards">
                     <input id="projectManageBoards" type="checkbox" checked />
                     <span>Create guide boards after repository indexing</span>
                 </label>
+                <div class="project-manage-policy">
+                    <div class="project-manage-policy-title">PERMISSIONS</div>
+                    <div class="modal-field">
+                        <!-- <label for="projectManageCodexPreset">Preset</label> -->
+                        <select id="projectManageCodexPreset">
+                            <option value="default">Global Default (Environment)</option>
+                            <option value="safe">Safe (Read-only)</option>
+                            <option value="balanced">Balanced</option>
+                            <option value="power">Power (Broader Access)</option>
+                            <option value="custom">Custom</option>
+                        </select>
+                        <!-- <div class="field-note">Preset applies per project. Use Custom for manual tuning.</div> -->
+                    </div>
+                    <details class="project-manage-policy-advanced">
+                        <summary>Advanced</summary>
+                        <div class="project-manage-policy-grid">
+                            <div class="modal-field">
+                                <label for="projectManageCodexModel">Model Override (Optional)</label>
+                                <input id="projectManageCodexModel" type="text" placeholder="gpt-5.2" autocomplete="off" />
+                            </div>
+                            <div class="modal-field">
+                                <label for="projectManageCodexSandbox">Sandbox</label>
+                                <select id="projectManageCodexSandbox">
+                                    <option value="">(global default)</option>
+                                    <option value="read-only">read-only</option>
+                                    <option value="workspace-write">workspace-write</option>
+                                    <option value="danger-full-access">danger-full-access</option>
+                                </select>
+                            </div>
+                            <div class="modal-field">
+                                <label for="projectManageCodexApproval">Approval</label>
+                                <select id="projectManageCodexApproval">
+                                    <option value="">(global default)</option>
+                                    <option value="never">never</option>
+                                    <option value="on-request">on-request</option>
+                                    <option value="on-failure">on-failure</option>
+                                    <option value="untrusted">untrusted</option>
+                                </select>
+                            </div>
+                            <div class="modal-field">
+                                <label for="projectManageCodexReasoning">Reasoning</label>
+                                <select id="projectManageCodexReasoning">
+                                    <option value="">(global default)</option>
+                                    <option value="minimal">minimal</option>
+                                    <option value="low">low</option>
+                                    <option value="medium">medium</option>
+                                    <option value="high">high</option>
+                                    <option value="xhigh">xhigh</option>
+                                </select>
+                            </div>
+                            <div class="modal-field">
+                                <label for="projectManageCodexWebSearch">Web Search</label>
+                                <select id="projectManageCodexWebSearch">
+                                    <option value="">(global default)</option>
+                                    <option value="disabled">disabled</option>
+                                    <option value="cached">cached</option>
+                                    <option value="live">live</option>
+                                </select>
+                            </div>
+                            <div class="modal-field">
+                                <label for="projectManageCodexNetwork">Network</label>
+                                <select id="projectManageCodexNetwork">
+                                    <option value="">(global default)</option>
+                                    <option value="off">off</option>
+                                    <option value="on">on</option>
+                                </select>
+                            </div>
+                        </div>
+                    </details>
+                </div>
                 <div class="project-manage-meta" id="projectManageMeta"></div>
                 <div class="project-manage-repo">
                     <div class="project-manage-repo-head">

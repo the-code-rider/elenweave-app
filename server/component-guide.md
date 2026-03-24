@@ -8,16 +8,24 @@ Use component combinations to make explanations scannable, visual, and decision-
 ### Code explanation pattern
 - Add one `html-text` node for intent or problem statement.
 - Add one `CodeSnippet` node for the concrete excerpt.
+- Add one `HtmlPreview` node when the code is runnable HTML/CSS/JS.
 - Add one `MermaidBlock` node to show flow/state at a glance.
 - Add one `MarkdownBlock` node for edge cases plus pros and cons.
-- Connect with directional edges: intent -> code -> diagram -> analysis.
+- Connect with directional edges: intent -> code -> preview/diagram -> analysis.
 
 ### Data-flow or logic sequence pattern
 - Create one stage node per step left-to-right (`html-text` or `MarkdownBlock`).
 - Use `MermaidBlock` for canonical sequence or branching behavior.
 - For stages that transform data, attach nearby `CodeSnippet` nodes.
+- If a stage outputs HTML UI, place a nearby `HtmlPreview` linked from its `CodeSnippet`.
 - Use `SvgBlock` when Mermaid cannot express custom infographic needs (legends, domain icons, custom callouts).
 - Use short edge labels (`input`, `transform`, `error`, `fallback`, `tradeoff`).
+
+### HTML demo pattern
+- Use one `CodeSnippet` node as source-of-truth (`data.code` holds full HTML). 
+- Add one `HtmlPreview` node with matching HTML in `data.html`.
+- Connect `CodeSnippet -> HtmlPreview` with a label like `renders` or `sync-source`.
+- Use this pairing for interactive mini-apps, demos, and HTML prototypes.
 
 ### Media-augmented pattern
 - Use `ImageViewer` for architecture screenshots or diagrams when an external visual source adds context.
@@ -37,6 +45,31 @@ Use component combinations to make explanations scannable, visual, and decision-
   "h": 440,
   "props": { "title": "Parser", "filename": "parser.js", "language": "javascript" },
   "data": { "code": "function parse(v){ return JSON.parse(v); }" }
+}
+```
+
+### HtmlPreview node
+```json
+{
+  "id": "preview_1",
+  "type": "html",
+  "component": "HtmlPreview",
+  "x": 860,
+  "y": 220,
+  "w": 480,
+  "h": 320,
+  "props": { "title": "Live Preview" },
+  "data": { "html": "<!doctype html><html><body><h1>Hello</h1></body></html>" }
+}
+```
+
+### CodeSnippet -> HtmlPreview edge
+```json
+{
+  "id": "edge_code_preview_1",
+  "from": "code_1",
+  "to": "preview_1",
+  "label": "renders"
 }
 ```
 
@@ -110,18 +143,28 @@ Use component combinations to make explanations scannable, visual, and decision-
 1. Add a start node (`html-text`) describing scope.
 2. Add stage nodes for the core sequence.
 3. Add `CodeSnippet` near each critical implementation stage.
-4. Add `MermaidBlock` to summarize full logic and branching.
-5. Add `SvgBlock` for custom infographic details Mermaid cannot express well.
-6. Add `MarkdownBlock` for edge cases and pros/cons.
-7. Use directional edges with labels (`input`, `transform`, `error`, `fallback`, `tradeoff`).
+4. For HTML-producing stages, add `HtmlPreview` and connect from the snippet (`renders`).
+5. Add `MermaidBlock` to summarize full logic and branching.
+6. Add `SvgBlock` for custom infographic details Mermaid cannot express well.
+7. Add `MarkdownBlock` for edge cases and pros/cons.
+8. Use directional edges with labels (`input`, `transform`, `error`, `fallback`, `tradeoff`).
+
+## Recipe: HTML Mini-App or Interactive Demo
+1. Create one `html-text` intent node that states what the demo should prove.
+2. Add one `CodeSnippet` node containing complete runnable HTML (`data.code`).
+3. Add one `HtmlPreview` node with the same HTML in `data.html`.
+4. Connect `CodeSnippet -> HtmlPreview` with edge label `renders`.
+5. Add one `MarkdownBlock` for controls, assumptions, and limitations.
+6. Keep snippet and preview adjacent so readers can compare source and output quickly.
 
 ## Recipe: Explain How Code Works
 1. Add a `html-text` root node titled `What this module does` with one-sentence intent.
 2. Add `CodeSnippet` nodes for 2-4 key functions (entrypoint, branch logic, side effects, persistence).
-3. Add one `MermaidBlock` that maps runtime flow and decision points.
-4. Add a `MarkdownBlock` titled `Key invariants` listing assumptions, failure paths, and recovery behavior.
-5. Connect intent -> function snippets -> flow -> invariants with short edge labels (`calls`, `guards`, `writes`, `returns`).
-6. Keep snippets short and focused on the lines that explain behavior, not boilerplate.
+3. If any snippet is full HTML UI logic, pair it with `HtmlPreview`.
+4. Add one `MermaidBlock` that maps runtime flow and decision points.
+5. Add a `MarkdownBlock` titled `Key invariants` listing assumptions, failure paths, and recovery behavior.
+6. Connect intent -> function snippets -> preview/flow -> invariants with short edge labels (`calls`, `guards`, `writes`, `returns`).
+7. Keep snippets short and focused on the lines that explain behavior, not boilerplate.
 
 ## Recipe: Explain Previous Few Commits
 1. Start with one `MarkdownBlock` timeline node summarizing the selected commit window (`N-2`, `N-1`, `N`).
@@ -142,5 +185,6 @@ Use component combinations to make explanations scannable, visual, and decision-
 ## Layout Rules
 - Keep a primary left-to-right spine for sequence readability.
 - Keep annotation nodes (code, mermaid, svg, markdown, image) near their owning stage.
+- Place `CodeSnippet` and `HtmlPreview` side-by-side when both are present.
 - Prefer 6-14 nodes per diagram cluster before splitting into another chain.
 - Keep each node single-purpose; avoid duplicated narrative.

@@ -39,12 +39,14 @@ On send, the app creates a node using these fields and adds it to the board.
 - **Key**: `OptionPicker`
 - **Component**: `OptionPicker`
 - **Use**: Single selection from a list.
+- **Follow-up support**: Yes. Can be used to ask AI follow-up questions when `data.aiFollowUp` is present.
 
 ### Text Input
 
 - **Key**: `TextInput`
 - **Component**: `TextInput`
 - **Use**: Freeform text input.
+- **Follow-up support**: Yes. Can be used to ask AI follow-up questions when `data.aiFollowUp` is present.
 
 ### Datetime
 
@@ -126,6 +128,33 @@ These are registered in `app.js` and described in `CHART_COMPONENT_SPECS`.
 - **Key**: `MarkdownBlock`
 - **Component**: `MarkdownBlock` (local app component)
 - **Use**: Render AI markdown output.
+
+## Follow-up Question Components
+
+For AI follow-up prompts that ask the user a question, only these components are recognized:
+
+- `TextInput`
+- `OptionPicker`
+
+Follow-up nodes must include `data.aiFollowUp`:
+
+```json
+{
+  "question": "What should I optimize first?",
+  "status": "open"
+}
+```
+
+Expected answer fields:
+
+- `OptionPicker`: `data.choice` (fallback: `data.value`)
+- `TextInput`: `data.value` (fallback: `data.text`)
+
+Notes:
+
+- A node is treated as a follow-up node only when component is `TextInput` or `OptionPicker`, `data.aiFollowUp` exists, and `data.aiFollowUp.status !== "done"`.
+- After successful follow-up apply, the app marks `data.aiFollowUp.status = "done"`.
+- See `docs/followup.md` for full follow-up flow details.
 
 ## How to add a new component
 
